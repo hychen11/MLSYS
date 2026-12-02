@@ -25,6 +25,75 @@ Continuous Batching（也叫迭代级调度，iteration-level scheduling，最�
 
 V1 相比 V0 最大的设计变化是：**调度器眼里不再有「Prefill 阶段」和「Decode 阶段」之分**。源码注释里明确写了 "no 'decoding phase' nor 'prefill phase'"：每个请求只是不停地把 `num_computed_tokens`（已计算 Token 数）推向 `num_tokens_with_spec`（含投机 Token 的总目标数）。这种统一视角，正是 [Chunked Prefill](06-chunked-prefill.md) 能把 Prefill 和 Decode 混在一步里跑的前提。
 
+## 为什么多一个请求几乎不变慢：Decode 的步长下限
+
+> The decode step floor is 4.8 ms: a gap of 4.8 ms means nobody noticed the newcomer at all.
+
+这句话的意思是：Decode 每一步至少要 4.8 ms，这是**下限**。新请求加入 Batch 后，如果每步之间的间隔还是 4.8 ms，说明多出来的这个请求**完全没有拖慢**其他人。要理解它，把一步 Decode 拆成「搬权重」和「算」两部分。
+
+以 **8B 稠密模型、BF16、H100 SXM**（峰值 989 TFLOPS，带宽 3.35 TB/s）为例，Batch 里有 $n$ 个 Decode 请求，每个请求这一步出 1 个 Token。
+
+### 访存：每步都要把权重完整读一遍
+
+$$
+\text{Bytes}_{\text{weight}} = 8\text{B} \times 2\ \text{Bytes} = 16\ \text{GB}
+\qquad
+T_{\text{mem}} = \frac{16\ \text{GB}}{3.35\ \text{TB/s}} \approx 4.8\ \text{ms}
+$$
+
+关键在于：**这 16 GB 是整个 Batch 共用的**。权重从 HBM 读进来一次，$n$ 个 Token 都拿它来算，所以 $T_{\text{mem}}$ 和 $n$ 无关。不管 Batch 里有 1 个还是 100 个请求，搬权重都要 4.8 ms，这就是「floor」。
+
+### 计算：随 Token 数线性增长
+
+前向时每个参数对每个 Token 做一次乘加（2 FLOP），所以每个 Token 约 $2 \times 8\text{B} = 16$ GFLOP：
+
+$$
+T_{\text{compute}} = \frac{n \times 16\ \text{GFLOP}}{989\ \text{TFLOPS}} \approx n \times 0.016\ \text{ms}
+$$
+
+### 一边读一边算：取两者的最大值
+
+GPU 读权重和做计算是流水线重叠的：前一块权重在算，下一块权重已经在读。所以一步的时间不是两者相加，而是取较慢的那个：
+
+$$
+T_{\text{step}} \approx \max(T_{\text{mem}},\ T_{\text{compute}})
+$$
+
+| Batch 中的 Decode 请求数 $n$ | $T_{\text{compute}}$ | $T_{\text{mem}}$ | $T_{\text{step}}$ | 瓶颈 |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 0.016 ms | 4.8 ms | 4.8 ms | 访存 |
+| 64 | 1.0 ms | 4.8 ms | 4.8 ms | 访存 |
+| 256 | 4.1 ms | 4.8 ms | 4.8 ms | 访存 |
+| **≈ 295** | **4.8 ms** | **4.8 ms** | **4.8 ms** | **平衡点** |
+| 512 | 8.3 ms | 4.8 ms | 8.3 ms | 计算 |
+
+两边相等时就是平衡点：
+
+$$
+\frac{n \times 16\ \text{GFLOP}}{989\ \text{TFLOPS}} = \frac{16\ \text{GB}}{3.35\ \text{TB/s}}
+\quad\Rightarrow\quad
+n = \frac{989}{3.35} \approx 295
+$$
+
+这个 295 正好就是 H100 的**屋脊点**（见 [Roofline](../performance/roofline.md#屋顶与屋脊点)）。原因是 Batch 为 $n$ 时，Decode 的算术强度为
+
+$$
+AI = \frac{n \times 2P\ \text{FLOP}}{2P\ \text{Bytes}} = n\ \text{FLOP/Byte}
+$$
+
+（$P$ 为参数量）。所以「凑多少个请求能把 Decode 喂饱」，答案就是 $n \approx AI_{\text{critical}}$。（Roofline 章里单个 Linear 算出的 $M > 345$ 是同一个量级，差别在于那里把激活的读写也算进了 Bytes。）
+
+!!! tip "这就是 Continuous Batching 的收益来源"
+    在 $n$ 小于平衡点之前，GPU 的算力大部分闲着，每步时间被搬权重卡死在 4.8 ms。这时新请求补进来，**每步时间不变**，老请求的 TPOT 不受影响，系统吞吐却随 $n$ 线性增长：$n=1$ 时约 208 Token/s，$n=64$ 时约 13,000 Token/s。新请求几乎是「免费搭车」。超过平衡点后进入 Compute-bound 区，再加请求就会让每步变长，所有人的 TPOT 一起上升。
+
+### 实际中下限会更高
+
+上面是理想估算，真实的 Decode 步长通常比 4.8 ms 长，平衡点也更难达到：
+
+- **KV Cache 也要读，而且不能共享**：每个请求读自己的历史 KV，这部分随 $n \times$ 上下文长度增长。以 Llama-3-8B 为例（每 Token 的 KV 约 128 KiB，见[第 1 章](01-basics.md#prefilldecode-与-kv-cache)），64 个请求、每个 2048 Token 上下文，就要额外读约 17 GB，和权重差不多大，步长接近翻倍。所以长上下文下「新人免费」并不成立。
+- **带宽达不到峰值**：实测带宽一般只有峰值的 80%–90%，再加上 Kernel 启动等开销（见[第 7 章](07-graph-optimization.md)）。
+- **新请求的 Prefill 会被注意到**：上面只算了 Decode。新请求进来时要先 Prefill，一个 2000 Token 的 Prompt 约 $2000 \times 16 = 32$ TFLOP，单独就要约 32 ms。如果它和 Decode 挤在同一步里跑，这一步会明显变长，其他用户能感觉到卡顿。这正是 [Chunked Prefill](06-chunked-prefill.md) 用 Token 预算把 Prefill 切小块的原因：每步只混入一小段 Prefill，让步长尽量贴着下限。
+
 ## Scheduler 的两条队列
 ```
                 Scheduler.schedule()
