@@ -3,13 +3,22 @@ site_description: LLM 推理系统、CUDA 算子、量化与性能分析学习�
 site_url: https://hychen11.github.io/MLSYS/
 repo_url: https://github.com/hychen11/MLSYS
 repo_name: hychen11/MLSYS
-edit_uri: edit/main/docs/
+edit_uri: edit/main/content/
+
+# 笔记正文在 ../content，本目录只放站点渲染相关的配置和主题
+docs_dir: ../content
+site_dir: site   # 构建产物，已 gitignore
 
 theme:
   name: material
+  custom_dir: theme
   language: zh
+  font:
+    text: Noto Sans SC
+    code: JetBrains Mono
   features:
     - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.sections
     - navigation.indexes
     - navigation.top
@@ -18,25 +27,33 @@ theme:
     - search.highlight
     - search.suggest
     - content.code.copy
+    - content.code.annotate
+    - content.tooltips
+    - search.share
     - content.action.edit
     - toc.follow
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: indigo
-      accent: orange
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-night
         name: 切换到深色模式
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: indigo
-      accent: orange
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-sunny
         name: 切换到浅色模式
   icon:
+    logo: material/chip
     repo: fontawesome/brands/github
+    admonition:
+      note: material/pencil-circle
+      abstract: material/text-box-outline
+      question: material/lightbulb-on-outline
 
 plugins:
   - search:
@@ -67,6 +84,13 @@ markdown_extensions:
       generic: true
   - pymdownx.tabbed:
       alternate_style: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.mark
+  - pymdownx.keys
+  - pymdownx.tasklist:
+      custom_checkbox: true
 
 extra_javascript:
   - javascripts/mathjax.js
@@ -87,6 +111,7 @@ nav:
       - Chunked Prefill 与 Token Budget: inference/06-chunked-prefill.md
       - Attention 后端与图优化: inference/07-graph-optimization.md
       - 投机解码: inference/08-speculative-decoding.md
+      - KV Cache 管理与 Cache-aware Routing: inference/09-cache-aware-routing.md
       - nano-vllm 源码走读:
           - 接口与引擎主循环: inference/nano-vllm/01-engine.md
           - 模型与核心算子: inference/nano-vllm/02-model.md
@@ -98,6 +123,12 @@ nav:
       - Shared Memory Bank Conflict: cuda/shared-memory-bank.md
   - 量化:
       - 数值格式与量化基础: quantization/basics.md
+
+extra:
+  generator: false
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/hychen11/MLSYS
 
 validation:
   links:

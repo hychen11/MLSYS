@@ -23,11 +23,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt
-      - run: mkdocs build --strict
+          cache-dependency-path: web/requirements.txt
+      - run: pip install -r web/requirements.txt
+      - run: mkdocs build --strict -f web/mkdocs.yml
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: web/site
 
   deploy:
     needs: build
