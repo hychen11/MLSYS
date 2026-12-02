@@ -112,6 +112,7 @@ nav:
       - Attention 后端与图优化: inference/07-graph-optimization.md
       - 投机解码: inference/08-speculative-decoding.md
       - KV Cache 管理与 Cache-aware Routing: inference/09-cache-aware-routing.md
+      - CPU 开销：多进程与 Overlap 调度: inference/10-cpu-overhead.md
       - nano-vllm 源码走读:
           - 接口与引擎主循环: inference/nano-vllm/01-engine.md
           - 模型与核心算子: inference/nano-vllm/02-model.md

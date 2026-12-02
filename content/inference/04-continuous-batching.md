@@ -67,6 +67,29 @@ $$
 | **≈ 295** | **4.8 ms** | **4.8 ms** | **4.8 ms** | **平衡点** |
 | 512 | 8.3 ms | 4.8 ms | 8.3 ms | 计算 |
 
+!!! abstract "速查：一个 step 的时间"
+    $$
+    T_{\text{step}} \approx 4.8\ \text{ms} \times \max\left(1, \frac{N}{295}\right)
+    $$
+
+    $N$ 是这一步里所有请求加起来的 Token 数（纯 Decode 时就是并发请求数）。$N < 295$ 是 Memory-bound，$N > 295$ 是 Compute-bound。4.8 ms 是任何一步的最低时间；295 是 GPU 在 4.8 ms 里能算完的 Token 数；$N/295$ 是这一步的计算量折合成几次「读权重」的时间。
+
+    | 量 | 数值 | 怎么来的 |
+    | --- | --- | --- |
+    | 显存带宽 | 3.35 TB/s | H100 SXM 的 HBM3 规格 |
+    | BF16 算力 | 989 TFLOP/s | Dense，不含 2:4 稀疏（稀疏是 1979） |
+    | 读一遍权重 | ≈ 4.8 ms | 16 GB ÷ 3.35 TB/s |
+    | 每 Token 计算量 | ≈ 16 GFLOP | 2 × 参数量 |
+    | 拐点 | ≈ 295 Token/step | 989 ÷ 3.35，与模型大小无关 |
+    | 吞吐上限 | ≈ 61,800 Token/s | 989 TFLOP/s ÷ 16 GFLOP |
+    | 每 Token 的 KV | ≈ 128 KiB | 2 × 32 层 × 8 KV 头 × 128 维 × 2 Bytes |
+
+**几个容易误解的地方**：
+
+- **「搬权重」不是加载模型**：模型早就在 HBM 里了，这里指每一步都要把权重从 HBM 搬到 SM。SM 上的缓存装不下整个模型，所以每步都得重新搬一次。
+- **取 max，不是相加**：$N = 295$ 时，一步是 4.8 ms，不是 9.6 ms。
+- **$2P$ 会约掉**：每个参数每个 Token 做一次乘加（2 FLOP），BF16 每个参数占 2 Bytes，所以拐点就等于算力 ÷ 带宽。
+
 两边相等时就是平衡点：
 
 $$
@@ -86,13 +109,50 @@ $$
 !!! tip "这就是 Continuous Batching 的收益来源"
     在 $n$ 小于平衡点之前，GPU 的算力大部分闲着，每步时间被搬权重卡死在 4.8 ms。这时新请求补进来，**每步时间不变**，老请求的 TPOT 不受影响，系统吞吐却随 $n$ 线性增长：$n=1$ 时约 208 Token/s，$n=64$ 时约 13,000 Token/s。新请求几乎是「免费搭车」。超过平衡点后进入 Compute-bound 区，再加请求就会让每步变长，所有人的 TPOT 一起上升。
 
+### 换配置会怎样
+
+- **换模型只改 4.8 ms**：拐点 295 只取决于硬件和精度。
+- **换 GPU 或精度会改 295**：拐点 ≈ 算力 × 每参数字节数 ÷ (2 × 带宽)，BF16 时 2 约掉，就是 989 ÷ 3.35。
+
+> **例子**：70B 的 BF16 模型约 140 GB，读一遍约 42 ms，这就是它的步长下限；拐点仍是 295。
+>
+> **例子**：只把权重量化成 FP8、计算仍用 BF16，每步搬的字节减半，拐点降到约 148。
+
+### 过了拐点：吞吐封顶，延迟变长
+
+在拐点以内，多加用户几乎不花时间；过了拐点，吞吐封顶在约 61,800 Token/s，再多加的用户只会让每个人等得更久。
+
+- **平均每个 Token 的成本** $= 4.8\ \text{ms} \times \max(1/N,\ 1/295)$。拐点前，$N$ 越大越便宜；拐点后固定在约 16 µs。
+- **过了拐点，吞吐不涨，TPOT 变长**。所以 **~300 是最划算的点**：吞吐已经到顶，延迟还没开始涨。
+
+> **例子**：512 个用户拼一步。权重只读一次，4.8 ms，所有人共用；计算量 512 × 16 GFLOP ≈ 8.2 TFLOP，约 8.3 ms。这一步是 Compute-bound，吞吐 = 512 ÷ 8.3 ms ≈ 61,800 Token/s。每个用户的 TPOT 是 8.3 ms；涨到 1024 个用户，吞吐不变，TPOT 变成 16.6 ms。
+
 ### 实际中下限会更高
 
-上面是理想估算，真实的 Decode 步长通常比 4.8 ms 长，平衡点也更难达到：
+上面是理想估算，真实的 Decode 步长通常比 4.8 ms 长，平衡点也更难达到，真实拐点要靠 Profile 测出来：
 
-- **KV Cache 也要读，而且不能共享**：每个请求读自己的历史 KV，这部分随 $n \times$ 上下文长度增长。以 Llama-3-8B 为例（每 Token 的 KV 约 128 KiB，见[第 1 章](01-basics.md#prefilldecode-与-kv-cache)），64 个请求、每个 2048 Token 上下文，就要额外读约 17 GB，和权重差不多大，步长接近翻倍。所以长上下文下「新人免费」并不成立。
+- **KV Cache 也要读，而且不能共享**：每个请求读自己的历史 KV，这部分随 $n \times$ 上下文长度增长，会把 Decode 拉回 Memory-bound。所以 Batch 能开多大，往往先受限于 KV 占的显存和读它的带宽；PagedAttention、GQA/MLA、KV 量化都是为了解决这个问题。
+
+    > **例子**：每 Token 的 KV 约 128 KiB（见[第 1 章](01-basics.md#prefilldecode-与-kv-cache)）。512 个用户、每人 500 Token 上下文，KV 共约 33 GB，读一遍约 10 ms；加上权重，读取总共约 15 ms，比计算的 8.3 ms 还长。64 个请求、每个 2048 Token 上下文，也要额外读约 17 GB，和权重差不多大，步长接近翻倍。所以长上下文下「新人免费」并不成立。
+- **小 Batch 的 GEMM 效率偏低**：$M$ 很小时 Tensor Core 难以吃满。
 - **带宽达不到峰值**：实测带宽一般只有峰值的 80%–90%，再加上 Kernel 启动等开销（见[第 7 章](07-graph-optimization.md)）。
-- **新请求的 Prefill 会被注意到**：上面只算了 Decode。新请求进来时要先 Prefill，一个 2000 Token 的 Prompt 约 $2000 \times 16 = 32$ TFLOP，单独就要约 32 ms。如果它和 Decode 挤在同一步里跑，这一步会明显变长，其他用户能感觉到卡顿。这正是 [Chunked Prefill](06-chunked-prefill.md) 用 Token 预算把 Prefill 切小块的原因：每步只混入一小段 Prefill，让步长尽量贴着下限。
+- **新请求的 Prefill 会被注意到**：上面只算了 Decode。新请求进来时要先 Prefill，一个 2000 Token 的 Prompt 约 $2000 \times 16 = 32$ TFLOP，单独就要约 32 ms。如果它和 Decode 挤在同一步里跑，这一步会明显变长，其他用户能感觉到卡顿，见下一节。
+
+## 混排的代价：长 Prefill 拖慢所有人
+
+Continuous Batching 让 Slot 几乎不空着，代价是 Prefill 和 Decode 在同一步里跑，一个长 Prefill 会拖慢同一步里的所有人。
+
+> **例子**：6 个 Slot × 20 步 = 120 个 Slot-step，只有 2 个是空的，而且是因为队列里已经没有新请求了，利用率远高于静态 Batching。
+>
+> 但带一个 2000 Token Prefill 的一步约 32 ms，纯 Decode 的一步只要 4.8 ms。同一步里的其他用户也只拿到 1 个 Token，却要等整步跑完。若 20 步里有 10 步带 Prefill，按 7 倍近似，用户平均约 19 ms 才出一个 Token，是理想值的 4 倍。
+
+- **这不浪费吞吐**：Decode Token 搭这趟车几乎免费，代价是延迟忽高忽低。SGLang 默认让 Prefill 单独占一步，其他人在这一步里一个 Token 都不出。
+- **用拐点来看**：纯 Decode 的一步只有 6 个 Token，在拐点左边很远，98% 的算力闲着；Prefill 的一步有 2000 多个 Token，在拐点右边很远，时间被拉长。**两种步都不在最佳点上。**
+
+| 解法 | 做法 | 代价 |
+| --- | --- | --- |
+| [Chunked Prefill](06-chunked-prefill.md)（Sarathi-Serve 等） | 把长 Prompt 切成块，每步塞 Decode Token 加一块 Prefill，凑到约 300 个 Token | 长 Prompt 自己的 TTFT 会变长一些 |
+| PD 分离（DistServe、Mooncake 等） | Prefill 和 Decode 跑在不同的 GPU 上 | 要在机器之间传 KV Cache |
 
 ## Scheduler 的两条队列
 ```

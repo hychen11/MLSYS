@@ -41,6 +41,55 @@ $$
 
 一条 4096 Token 的序列就要 512 MiB。如果要同时服务 64 条这样的序列，KV Cache 需要 32 GiB，比 16 GiB 的 BF16 权重还大。**KV Cache 能放多少，基本决定了能同时服务多少请求**，后面几章的显存管理都围绕它展开。
 
+## Prefill 里 Token 之间的依赖
+
+**每个 Token 依赖它前面的所有 Token，不依赖后面的。** 所以可以按从前到后的顺序分开算，但不能脱离前面的 KV 单独算。
+
+同一层里，不同 Token 的 Q 互相独立，可以并行算。但只有 Q 不够：前面 Token 的 K、V 要靠它们自己逐层算完 Attention 才能得到。
+
+- **只有 Attention 会把 Token 连起来。** QKV 投影、MLP、LayerNorm 都是每个 Token 各算各的。
+- **Attention 只往前看。** $\text{out}_i = \text{softmax}(q_i K_{\le i}^\top)\, V_{\le i}$，$q_i$ 只和位置 $\le i$ 的 K、V 做运算，跟别的 Q 无关。
+- **层与层之间有依赖。** Token $i$ 在第 $l+1$ 层的输入已经混进了 Token $1 \dots i$ 在第 $l$ 层的信息，它在第 $l+1$ 层的 K、V 由此算出。所以算第 $l+1$ 层之前，前面所有 Token 的第 $l$ 层必须先算完。
+
+$$
+h_i^{(l+1)} = \mathrm{MLP}\Big(\sum_{j \le i} a_{ij}\, V_j^{(l)}\Big), \qquad V_j^{(l)} = W_V\, h_j^{(l)}
+$$
+
+**为什么必须看前面**：Attention 是 Transformer 里唯一能让信息在 Token 之间流动的地方。下一个 Token 是在最后一个位置上预测的，这个位置必须看到整段 Prompt。
+
+> **例子**：「我吃了一个苹果」和「我买了一台苹果」，不看前文就分不出「苹果」是水果还是手机。
+
+**可以分开算，只要顺序对**：算 Token $i$ 时，只要前面 Token 每一层的 KV 已经在 Cache 里就行。Decode 一个一个算，[Chunked Prefill](06-chunked-prefill.md) 一块一块算，结果都和一次性算完一样。
+
+**一起算是为了快**：一次前向里权重只读一遍，Token 越多，读权重的开销被摊得越薄。Decode 没法这么做，因为下一个 Token 要等上一个采样出来才知道是什么。
+
+> **例子**（H100 SXM、8B BF16，推导见[第 4 章](04-continuous-batching.md#为什么多一个请求几乎不变慢decode-的步长下限)）：2000 个 Token 一个一个算，约 2000 × 4.8 ms ≈ 9.6 s；一次算完，权重只读一次，约 32 ms，相差约 300 倍。
+
+## Causal Mask
+
+**一次算的 Q 多于一个，就要加 Causal Mask；只有一个 Q，就不用加。** 推理时的 Mask 必须和训练时完全一致。
+
+| 场景 | 一次算几个 Q | 要不要 Causal Mask |
+| --- | --- | --- |
+| 训练 | 整段 | 要：防止位置 $i$ 看到它要预测的 $i+1$ |
+| 推理 Prefill | 整段 Prompt | 要 |
+| Chunked Prefill | 一块 | 要：块内 causal，块前面的 Cache 全部可见 |
+| Decode | 1 个 | 不用，只需按长度截断 |
+| [投机解码](08-speculative-decoding.md)验证 | $k$ 个 | 要：链式 Draft 用 causal，树形 Draft 用 Tree Mask |
+
+**推理时 Prefill 为什么还要 Mask**：
+
+- **分布要一致**：训练时每个位置在每一层都只见过前文。拿掉 Mask，前面 Token 的表示就变成模型从没见过的东西，偏差逐层叠加；最后一个 Token 从第 2 层开始读到的 V 也会被带歪。
+- **Cache 要一致**：Prefill 写进 Cache 的 KV，必须和逐个生成时算出的完全一样，后面的 Decode 才能接着用。
+
+**Decode 为什么不用**：唯一的 Q 就是最后一个位置，Cache 里没有任何「未来」Token，Mask 全为 true，加了等于没加。Decode 真正需要的是**长度限制**：PagedAttention、varlen FlashAttention 这类 Kernel 给每个请求传一个 `seq_len`，读到这个长度就停，不会读到 Padding 或别人的 KV。
+
+**实现上**：Mask 一般不会真的构造成矩阵，而是 Kernel 里一个 `j <= i` 的判断。FlashAttention 还会直接跳过整块都被 Mask 掉的 Tile，省下约一半计算。
+
+**KV Cache 之所以成立，靠的就是 Causal Mask。** 前面的 Token 不依赖后面的，所以它的 KV 一算出来就固定了，可以缓存，也可以分块算。
+
+> **例子**：BERT 这类双向模型每多一个 Token，前面所有 Token 的 KV 都会变，只能整段重算。Mask 的形状由模型的训练方式决定：BERT、T5 的 Encoder，以及部分 Prefix-LM 的 Prompt 部分，都是双向的。
+
 ## GQA 与 KV 头数
 
 若分组大小 `G = 4`，每 4 个 Query 头共享一组 K/V 头。MHA 中 `H_q = H_kv`；GQA 中 `H_q = G × H_kv`；MQA 则只有一个 KV 头。
@@ -107,4 +156,4 @@ $$
 | Sampling    | 从输出分布按 Temperature/Top-p 等采样下一个 Token       | GPU，轻量          | 复杂采样或约束解码略增开销  |
 | Detokenize  | 把 Token ID 拼回可读文本，流式返回                      | CPU 任务           | 与主循环争抢 CPU            |
 
-Tokenize / Detokenize 是 **CPU 任务**，却容易被忽视。当 GPU 优化到位后，CPU 上的这些环节反而可能成为新瓶颈——这正是 vLLM V1 引擎用多进程把它们和 GPU 核心循环重叠起来的原因。
+Tokenize / Detokenize 是 **CPU 任务**，却容易被忽视。当 GPU 优化到位后，CPU 上的这些环节反而可能成为新瓶颈——这正是 vLLM V1、SGLang 用多进程把它们和 GPU 核心循环重叠起来的原因，详见[第 10 章](10-cpu-overhead.md)。

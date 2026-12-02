@@ -17,6 +17,24 @@
 | 共享页 + 写时复制 | 共享前缀块 + Copy-on-Write |
 | 换出到磁盘 | 换出到 CPU 内存 / 丢弃后重算 |
 
+## 显存账本
+
+分页之前先算清楚：一张卡能放多少 KV。
+
+> **例子**（H100 80 GB、8B BF16）：
+>
+> - 权重 16 GB，固定不变。每个请求每 Decode 一步，KV 多 1 个 Token，约 128 KiB。
+> - SGLang 的 `--mem-fraction-static` 是（权重 + KV 池）占显存的比例，这里取 0.83，剩下约 17% 留给激活和 CUDA Graph。卡的 80 GiB 约合 86 GB，× 0.83 ≈ 71 GB，减去 16 GB 权重，KV 池约 55 GB。
+> - 55 GB ÷ 128 KiB ≈ 42 万个 Token，这是整张卡同时能存下的 Token 总数，所有请求共用。
+
+不分页会遇到两个问题：
+
+> **例子：按最大长度预留**。8k Token × 128 KiB = 1 GB/请求，55 GB 只够约 55 个并发请求，哪怕大多数请求实际只用了几百个 Token。
+>
+> **例子：外部碎片**。请求结束的时间不一样，空出来的洞是 0.4、0.6、0.3、0.2 GB。一共空了 1.5 GB，但新请求要一块连续的 1 GB，哪个洞都放不下。
+
+分页后，池子切成固定大小的页，请求长到哪就申请到哪，页和页之间不需要连续；浪费只剩最后一页没填满的那部分。
+
 ## Kernel 如何读取分散的 KV
 
 Attention 计算时，CUDA Kernel 通过 Block Table 拿到每个逻辑位置对应的 `physical_block_number`（物理块号）和 `physical_block_offset`（块内偏移），就能从分散的物理块里正确读到所有历史 KV。
@@ -39,6 +57,81 @@ const scalar_t* k_ptr = k_cache
 
 !!! note
     vLLM 官方这篇 Kernel 走读文档明确标注为「基于原始论文的历史文档，不再反映 vLLM 当前代码」。上面的指针公式请当作**理解原理的示意**；想读当前实现，要去看 V1 引擎的 Attention 后端。
+
+## Page Size 的取舍
+
+|  | vLLM | SGLang |
+| --- | --- | --- |
+| 默认 Page Size | 16 Token（≈ 2 MB） | 1 Token（≈ 128 KiB） |
+| 每个请求最多浪费 | 15 Token（≈ 1.9 MB） | 0 |
+| 前缀缓存的粒度 | 按整页做哈希匹配 | 按 Token，Radix Tree 在任何位置都能分叉 |
+| 代价 | 不满一页的前缀尾巴不能复用 | 页表更大；Kernel 要逐 Token gather，访存不如整页连续 |
+
+- **页太小**：Kernel 读 KV 时不够连续，难吃满带宽。
+- **页太大**：最后一页浪费多，前缀共享也变粗。
+- vLLM 论文在 ShareGPT 负载上测得 16 到 128 表现最好。SGLang 选 1，是为了让 [RadixAttention](05-prefix-cache.md#sglang-的-radixattention) 能按 Token 匹配前缀；它的文档也说明更大的 Page Size 一般 Kernel 更快，可以用 `--page-size` 调大。
+
+**「256 的倍数」是哪来的**：上游 FlashAttention-2 的 `flash_attn_with_kvcache` 用 Paged KV 时，`page_block_size` 必须是 256 的倍数。vLLM 用的是自己维护的 vllm-flash-attn，要求放宽到 16 的倍数，所以默认的 16 可以直接走 FlashAttention。
+
+> **例子**：如果真用 256，一页就是 256 × 128 KiB = 32 MB，平均每个请求浪费约 16 MB，前缀缓存也只能按 256 个 Token 对齐。
+
+**为什么 vLLM 的分支用 16 就行**：
+
+- FlashAttention 按 Tile（比如 128 个 Token）加载 K/V。上游 FA2 每个 Tile 只查一次页表，然后从一个起始地址连续读，所以一个 Tile 不能跨页，页大小必须是 Tile 的整数倍。
+- vLLM 的分支改成每一行（每个 Token）各自查页表、各自算地址，一个 Tile 就可以跨好几个 16-Token 的页。
+- 在 Hopper 上，Paged KV 很难用 TMA，只能改用 `cp.async`，让每个线程各自发出加载请求。FA3 里专门有一条 `PagedKVNonTMA` 路径处理这种情况。
+- 代价不大：一个 Token 在一层里的 K 是 2 KB 的连续数据，读取仍然是合并访存。多出来的只是读索引、算地址，以及用不上 TMA。
+
+**SGLang 也适配了 FlashAttention**：在 Hopper 上，Llama、Qwen 这类 MHA 模型默认用 FA3 后端，另有 FlashInfer、Triton 等后端可选，Page Size = 1 在这些后端上都能跑。Page Size > 1 也能在任何后端上用，因为一页 16 个 Token 的页表总能展开成一页 1 个 Token 的页表；FA3 和 FlashInfer 则能原生按大页来算。
+
+## Page Size = 1：映射、前缀树与代价
+
+Page Size = 1 的映射很便宜，它真正的代价在 Kernel 效率、每一步的索引准备和 KV 搬运上，而 Decode 几乎没有损失。
+
+**页大小、树节点和页表是三样东西**：
+
+- **Page Size**：显存分配的粒度。Page Size = 1 表示每个 Token 的 KV 可以放在池子里任何一个空位上。
+- **Radix Tree 节点**：一段不分叉的 Token 序列。节点数取决于分叉点有多少，跟 Token 总数无关。每个节点存两个等长数组：key 是 Token ID，value 是每个 Token 的 KV 槽位号，槽位不需要连续。
+- **请求页表**（SGLang 里叫 `req_to_token`）：运行时把路径上各节点的 value 拼起来，再接上新生成 Token 的槽位，Attention Kernel 按它去读 KV。
+
+```
+Token 序列（key） → 槽位号（value） → KV 池里的那一行
+```
+
+> **例子**：三个请求共用一段 2000 Token 的 System Prompt。
+>
+> ```
+> root
+>  └─ system（2000 token）
+>      ├─ 问题1（300 token）
+>      │   └─ 追问（200 token）
+>      └─ 问题2（500 token）
+> ```
+>
+> | 方案 | 条目或节点数 |
+> | --- | --- |
+> | Radix Tree，Page Size 1 | 4 个节点 |
+> | 按块 Hash，块大小 16（vLLM） | 约 190 个 Hash |
+> | 按块 Hash，块大小 1 | 3000 个 Hash |
+
+**映射有多大**：
+
+|  | 一个映射项 | 指向多少 KV |
+| --- | --- | --- |
+| SGLang，Page Size 1 | 4 B（页表是 int32；树节点里的编号是 int64，8 B） | 1 个 Token，128 KiB：32 层 × K、V 各 2 KB，即 64 个 Buffer 的同一行 |
+| vLLM，Block Size 16 | 4 B（int32） | 16 个 Token，2 MB |
+
+> **例子**：4 B 对 128 KiB，比例约 1 : 32768。80 GB 的 KV 对应 80 × 1024 MB ÷ 32768 = 2.5 MB 的映射；按实际 55 GB 的池子算，约 42 万个 Token × 4 B ≈ 1.7 MB。实现里页表通常按「最大请求数 × 最大上下文长度」提前整块分配，比如 2048 个请求 × 128k × 4 B ≈ 1 GB，比理论值大得多，但也只占 KV 池的 2% 左右。
+
+**Page Size = 1 的弊端**：
+
+1. **Kernel 用不上 TMA**：FlashInfer 实测，Page Size 1 的 Decode 和连续 KV 相比差距在 1% 以内，Prefill 慢约 10%。
+2. **索引多了 16 倍**：每一步都要为整个 Batch 按 Token 准备一份索引。
+3. **分配和树操作都按 Token 做**：每一步每个请求都要分配一个槽位；前缀匹配的耗时跟 Prompt 长度成正比，即 [LPM](05-prefix-cache.md#调度策略fcfs-与-lpm) 那节说的 $O(T)$。
+4. **搬 KV 时很零碎**：PD 分离、把 KV 下放到 CPU 或 SSD 时，要传很多小块，效率低。
+5. **有些后端只支持固定页大小**：比如 TRTLLM MHA 只支持 16/32/64，FlashMLA 是 64，Cutlass MLA 是 128。
+
+**怎么选**：负载以 Decode 为主、又靠前缀复用的，用 1（SGLang 默认）。Prefill 重、上下文长、要做 PD 分离或 KV 下放，或者用的是固定页大小的后端，就把 `--page-size` 调大。
 
 ## 内存共享与 Copy-on-Write
 
