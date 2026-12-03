@@ -151,7 +151,7 @@ Continuous Batching 让 Slot 几乎不空着，代价是 Prefill 和 Decode 在�
 
 | 解法 | 做法 | 代价 |
 | --- | --- | --- |
-| [Chunked Prefill](06-chunked-prefill.md)（Sarathi-Serve 等） | 把长 Prompt 切成块，每步塞 Decode Token 加一块 Prefill，凑到约 300 个 Token | 长 Prompt 自己的 TTFT 会变长一些 |
+| [Chunked Prefill](06-chunked-prefill.md)（Sarathi-Serve 等） | 把长 Prompt 切成块，每步塞 Decode Token 加一块 Prefill，凑到约 295 个 Token（拐点） | 长 Prompt 自己的 TTFT 会变长一些 |
 | PD 分离（DistServe、Mooncake 等） | Prefill 和 Decode 跑在不同的 GPU 上 | 要在机器之间传 KV Cache |
 
 ## Scheduler 的两条队列
