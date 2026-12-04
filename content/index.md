@@ -12,7 +12,7 @@ hide:
 
 # MLSys 笔记
 
-LLM 推理系统、GPU 性能分析、CUDA 算子和模型量化。每个优化都从它要解决的那个数字讲起。
+LLM 推理系统、多模态模型、GPU 性能分析、CUDA 算子和模型量化。每个优化都从它要解决的那个数字讲起。
 
 [从第 1 章开始](inference/01-basics.md){ .md-button .md-button--primary }
 [先看 Roofline](performance/roofline.md){ .md-button }
@@ -44,6 +44,16 @@ LLM 推理系统、GPU 性能分析、CUDA 算子和模型量化。每个优化�
 <a class="mls-card" href="inference/nano-vllm/01-engine/"><span class="mls-card__n">01</span><span class="mls-card__title">接口与引擎主循环</span><span class="mls-card__hook">LLMEngine 和 step() 循环</span></a>
 <a class="mls-card" href="inference/nano-vllm/02-model/"><span class="mls-card__n">02</span><span class="mls-card__title">模型与核心算子</span><span class="mls-card__hook">Qwen3、张量并行、Attention、采样</span></a>
 <a class="mls-card" href="inference/nano-vllm/03-runner/"><span class="mls-card__n">03</span><span class="mls-card__title">调度与 ModelRunner</span><span class="mls-card__hook">张量准备、KV 分配、CUDA Graph</span></a>
+</div>
+
+## 多模态：Qwen3-Omni
+
+<p class="mls-blurb">图片、音频怎么变成 Token，语音怎么从 Token 生成出来。</p>
+
+<div class="mls-cards">
+<a class="mls-card" href="omni/01-image-input/"><span class="mls-card__n">01</span><span class="mls-card__title">图像输入</span><span class="mls-card__hook">3136 个 Patch 怎么变成 784 个 Token</span></a>
+<a class="mls-card" href="omni/02-audio-input/"><span class="mls-card__n">02</span><span class="mls-card__title">音频输入与占位 Token</span><span class="mls-card__hook">每 100 帧 13 个 Token</span></a>
+<a class="mls-card" href="omni/03-speech-output/"><span class="mls-card__n">03</span><span class="mls-card__title">语音输出：Talker 与 MTP</span><span class="mls-card__hook">一帧 16 个编号由谁生成</span></a>
 </div>
 
 ## 性能分析、CUDA 与量化

@@ -11,6 +11,7 @@ MLSYS/
 ├── content/            # 笔记正文（只放 Markdown 和图片）
 │   ├── index.md        # 首页
 │   ├── inference/      # LLM 推理
+│   ├── omni/           # 多模态（Qwen3-Omni）
 │   ├── performance/    # 性能分析
 │   ├── cuda/           # CUDA 算子
 │   ├── quantization/   # 量化
@@ -28,6 +29,7 @@ MLSYS/
 ## 目录
 
 - **LLM 推理**（`content/inference/`）：KV Cache 与性能指标、vLLM、PagedAttention、Continuous Batching、Prefix Cache、Chunked Prefill、图优化、投机解码、KV Cache 管理与 Cache-aware Routing、CPU 开销与 Overlap 调度，以及 nano-vllm 源码走读
+- **多模态**（`content/omni/`）：Qwen3-Omni 的图像输入（Patch 合并、784×2048）、音频输入与占位 Token、语音输出（Talker 与 MTP）
 - **性能分析**（`content/performance/`）：Roofline 模型与 Nsight Compute
 - **CUDA 算子**（`content/cuda/`）：Reduce 从 V0 到 V7 的优化、Shared Memory Bank Conflict
 - **量化**（`content/quantization/`）：数值格式、量化基础、AWQ 与 SmoothQuant
