@@ -2,7 +2,7 @@
 
 ## Bank 是什么
 
-Shared Memory 是位于 SM 内部的高速片上存储（A100 每个 SM 最多 164 KB）。它不是一整块一次只能服务一个访问的存储，而是被划分成 **32 个 Bank**，不同 Bank 可以在同一周期并行服务同一条 Warp 访存指令。
+Shared Memory 是位于 SM 内部的高速片上存储（A100 每个 SM 最多 164 KB）。它不是一整块一次只能服务一个访问的存储，而是被划分成 **32 个 Bank**，不同 Bank 可以在同一周期并行服务同一条 Warp 访存指令。Warp 是 32 个一起执行同一条指令的线程，SM、Warp 等名词见 [Roofline 与 Nsight](../performance/roofline.md#nsight-compute-常用指标)。
 
 在默认的 32-bit 模式下，每个 Bank 宽 4 Bytes。相邻的 4 字节字依次落到 Bank 0、1、…、31，然后回到 Bank 0 循环。
 

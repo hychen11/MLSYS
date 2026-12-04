@@ -23,11 +23,11 @@ Continuous Batching（也叫迭代级调度，iteration-level scheduling，最�
 
 **PagedAttention 管「显存怎么放」，Continuous Batching 管「请求怎么调度」，二者结合才有 vLLM 的高吞吐。**
 
-V1 相比 V0 最大的设计变化是：**调度器眼里不再有「Prefill 阶段」和「Decode 阶段」之分**。源码注释里明确写了 "no 'decoding phase' nor 'prefill phase'"：每个请求只是不停地把 `num_computed_tokens`（已计算 Token 数）推向 `num_tokens_with_spec`（含投机 Token 的总目标数）。这种统一视角，正是 [Chunked Prefill](06-chunked-prefill.md) 能把 Prefill 和 Decode 混在一步里跑的前提。
+V1 相比 V0 最大的设计变化是：**调度器眼里不再有「Prefill 阶段」和「Decode 阶段」之分**。源码注释里明确写了 "no 'decoding phase' nor 'Prefill phase'"：每个请求只是不停地把 `num_computed_tokens`（已计算 Token 数）推向 `num_tokens_with_spec`（含投机 Token 的总目标数）。这种统一视角，正是 [Chunked Prefill](06-chunked-prefill.md) 能把 Prefill 和 Decode 混在一步里跑的前提。
 
 ## 为什么多一个请求几乎不变慢：Decode 的步长下限
 
-> The decode step floor is 4.8 ms: a gap of 4.8 ms means nobody noticed the newcomer at all.
+> The Decode step floor is 4.8 ms: a gap of 4.8 ms means nobody noticed the newcomer at all.
 
 这句话的意思是：Decode 每一步至少要 4.8 ms，这是**下限**。新请求加入 Batch 后，如果每步之间的间隔还是 4.8 ms，说明多出来的这个请求**完全没有拖慢**其他人。要理解它，把一步 Decode 拆成「搬权重」和「算」两部分。
 
@@ -86,7 +86,7 @@ $$
 
 **几个容易误解的地方**：
 
-- **「搬权重」不是加载模型**：模型早就在 HBM 里了，这里指每一步都要把权重从 HBM 搬到 SM。SM 上的缓存装不下整个模型，所以每步都得重新搬一次。
+- **「搬权重」不是加载模型**：模型早就在 HBM（显存）里了，这里指每一步都要把权重从 HBM 搬到 SM（Streaming Multiprocessor，GPU 上做计算的单元，H100 有 132 个）。所有 SM 的片上缓存加起来只有几十 MB，装不下 16 GB 的模型，所以每步都得重新搬一次。
 - **取 max，不是相加**：$N = 295$ 时，一步是 4.8 ms，不是 9.6 ms。
 - **$2P$ 会约掉**：每个参数每个 Token 做一次乘加（2 FLOP），BF16 每个参数占 2 Bytes，所以拐点就等于算力 ÷ 带宽。
 
@@ -123,7 +123,7 @@ $$
 在拐点以内，多加用户几乎不花时间；过了拐点，吞吐封顶在约 61,800 Token/s，再多加的用户只会让每个人等得更久。
 
 - **平均每个 Token 的成本** $= 4.8\ \text{ms} \times \max(1/N,\ 1/295)$。拐点前，$N$ 越大越便宜；拐点后固定在约 16 µs。
-- **过了拐点，吞吐不涨，TPOT 变长**。所以 **~300 是最划算的点**：吞吐已经到顶，延迟还没开始涨。
+- **过了拐点，吞吐不涨，TPOT 变长**。所以 **295 左右是最划算的点**：吞吐已经到顶，延迟还没开始涨。
 
 > **例子**：512 个用户拼一步。权重只读一次，4.8 ms，所有人共用；计算量 512 × 16 GFLOP ≈ 8.2 TFLOP，约 8.3 ms。这一步是 Compute-bound，吞吐 = 512 ÷ 8.3 ms ≈ 61,800 Token/s。每个用户的 TPOT 是 8.3 ms；涨到 1024 个用户，吞吐不变，TPOT 变成 16.6 ms。
 
@@ -131,20 +131,20 @@ $$
 
 上面是理想估算，真实的 Decode 步长通常比 4.8 ms 长，平衡点也更难达到，真实拐点要靠 Profile 测出来：
 
-- **KV Cache 也要读，而且不能共享**：每个请求读自己的历史 KV，这部分随 $n \times$ 上下文长度增长，会把 Decode 拉回 Memory-bound。所以 Batch 能开多大，往往先受限于 KV 占的显存和读它的带宽；PagedAttention、GQA/MLA、KV 量化都是为了解决这个问题。
+- **KV Cache 也要读，而且不能共享**：每个请求读自己的历史 KV，这部分随 $n \times$ 上下文长度增长，会把 Decode 拉回 Memory-bound。所以 Batch 能开多大，往往先受限于 KV 占的显存和读它的带宽；PagedAttention（第 3 章）、GQA（第 1 章）、DeepSeek 的 MLA（把 KV 压缩成低维向量存）、KV 量化都是为了解决这个问题。
 
     > **例子**：每 Token 的 KV 约 128 KiB（见[第 1 章](01-basics.md#prefilldecode-与-kv-cache)）。512 个用户、每人 500 Token 上下文，KV 共约 33 GB，读一遍约 10 ms；加上权重，读取总共约 15 ms，比计算的 8.3 ms 还长。64 个请求、每个 2048 Token 上下文，也要额外读约 17 GB，和权重差不多大，步长接近翻倍。所以长上下文下「新人免费」并不成立。
-- **小 Batch 的 GEMM 效率偏低**：$M$ 很小时 Tensor Core 难以吃满。
-- **带宽达不到峰值**：实测带宽一般只有峰值的 80%–90%，再加上 Kernel 启动等开销（见[第 7 章](07-graph-optimization.md)）。
+- **小 Batch 的矩阵乘效率偏低**：矩阵乘的行数 $M$（这里就是一步里的 Token 数）很小时，Tensor Core（GPU 上专做矩阵乘的单元）按固定大小的块计算，多出来的行只能补零。
+- **带宽达不到峰值**：实测带宽一般只有峰值的 80%–90%，再加上 Kernel 启动等开销（见[第 7 章](07-graph-optimization.md#decode-的第二重等待cpu-启动开销)）。
 - **新请求的 Prefill 会被注意到**：上面只算了 Decode。新请求进来时要先 Prefill，一个 2000 Token 的 Prompt 约 $2000 \times 16 = 32$ TFLOP，单独就要约 32 ms。如果它和 Decode 挤在同一步里跑，这一步会明显变长，其他用户能感觉到卡顿，见下一节。
 
 ## 混排的代价：长 Prefill 拖慢所有人
 
 Continuous Batching 让 Slot 几乎不空着，代价是 Prefill 和 Decode 在同一步里跑，一个长 Prefill 会拖慢同一步里的所有人。
 
-> **例子**：6 个 Slot × 20 步 = 120 个 Slot-step，只有 2 个是空的，而且是因为队列里已经没有新请求了，利用率远高于静态 Batching。
+> **例子**：Batch 里有 6 个位置（Slot），跑 20 步，一共 120 个 Slot-step。Continuous Batching 下只有 2 个空着，而且是因为队列里已经没有新请求了；静态 Batching 要等整批最长的请求结束，空着的会多得多。
 >
-> 但带一个 2000 Token Prefill 的一步约 32 ms，纯 Decode 的一步只要 4.8 ms。同一步里的其他用户也只拿到 1 个 Token，却要等整步跑完。若 20 步里有 10 步带 Prefill，按 7 倍近似，用户平均约 19 ms 才出一个 Token，是理想值的 4 倍。
+> 但带一个 2000 Token Prefill 的一步约 32 ms，纯 Decode 的一步只要 4.8 ms。同一步里的其他用户也只拿到 1 个 Token，却要等整步跑完。若 20 步里有 10 步带 Prefill，用户平均每 (10 × 32 + 10 × 4.8) ÷ 20 ≈ 18 ms 才出一个 Token，是 4.8 ms 的近 4 倍。
 
 - **这不浪费吞吐**：Decode Token 搭这趟车几乎免费，代价是延迟忽高忽低。SGLang 默认让 Prefill 单独占一步，其他人在这一步里一个 Token 都不出。
 - **用拐点来看**：纯 Decode 的一步只有 6 个 Token，在拐点左边很远，98% 的算力闲着；Prefill 的一步有 2000 多个 Token，在拐点右边很远，时间被拉长。**两种步都不在最佳点上。**
@@ -176,7 +176,7 @@ Continuous Batching 让 Slot 几乎不空着，代价是 Prefill 和 Decode 在�
 
 「调度 → 前向 → 处理产出」循环：
 
-- **`schedule()`**：一步调度的核心。它给一个 **token 预算（`token_budget`）**，先遍历 `running` 队列给正在生成的请求分配 Token 和 KV 块，预算还有富余、且没发生抢占时，再从 `waiting` 队列拉新请求进来。最后打包成 `SchedulerOutput` 交给模型执行。
+- **`schedule()`**：一步调度的核心。它给一个 **Token 预算（`token_budget`）**，先遍历 `running` 队列给正在生成的请求分配 Token 和 KV 块，预算还有富余、且没发生抢占时，再从 `waiting` 队列拉新请求进来。最后打包成 `SchedulerOutput` 交给模型执行。
 - **`update_from_output()`**：拿到模型这一步的输出后，把采样出的 Token 追加回各请求、检查停止条件（EOS/长度上限）、释放已完成请求的资源，并组装成返回给客户端的结果。
 
 ```python
@@ -224,14 +224,14 @@ def schedule(self):
 
 被抢占的请求在 `_preempt_request()` 里经历一套清理：释放它的 KV 块和编码器缓存 → 状态置为 `PREEMPTED` → **`num_computed_tokens` 归零** → 重新塞回 `waiting` 队列的**队头**，等有资源了优先恢复。
 
-**关键点**：注意 `num_computed_tokens` 归零这一步——它意味着 V1 的抢占恢复策略是**重计算（Recompute）**：被抢占的请求下次调度时，从头把 Prompt 和已生成的 Token 重新 Prefill 一遍，而不是从 CPU 换回 KV（与第 3 节的两种恢复方式呼应）。官方调优文档说明 V1 默认用重计算而非换出，因为在 V1 架构下重计算开销更低；开着 Prefix Cache 时，被释放的满块若还没被淘汰，恢复时可以直接命中。
+**关键点**：注意 `num_computed_tokens` 归零这一步——它意味着 V1 的抢占恢复策略是**重计算（Recompute）**：被抢占的请求下次调度时，从头把 Prompt 和已生成的 Token 重新 Prefill 一遍，而不是从 CPU 换回 KV（见[第 3 章](03-paged-attention.md#显存不足时的抢占)的两种恢复方式）。官方调优文档说明 V1 默认用重计算而非换出，因为在 V1 架构下重计算开销更低；开着 Prefix Cache 时，被释放的满块若还没被淘汰，恢复时可以直接命中。
 
-**提示**：读调度器源码时抓住这条主线——**`waiting`/`running` 两队列 + `token_budget` 预算 + `allocate_slots` 返回值驱动抢占**。前文的调度循环，落到代码就是这三者的相互作用。更深入的调度细节（Chunked Prefill 如何切分）见第 6 节；第 8 节会用 nano-vllm 的精简 Scheduler 再走一遍同样的流程。
+**提示**：读调度器源码时抓住这条主线——**`waiting`/`running` 两队列 + `token_budget` 预算 + `allocate_slots` 返回值驱动抢占**。前文的调度循环，落到代码就是这三者的相互作用。Chunked Prefill 如何切分见[第 6 章](06-chunked-prefill.md)；[nano-vllm 走读](nano-vllm/03-runner.md)会用它的精简 Scheduler 再走一遍同样的流程。
 
-Continuous Batching 虽好，但调度器面对的是一组相互冲突的目标，工程上要清楚这些权衡：
+调度器要同时照顾几个互相冲突的目标：
 
-- **吞吐 vs 延迟**：一步里塞进的请求越多，系统吞吐越高，但每步的前向计算耗时也越长，单请求的 TPOT 会略微变差。批次大小需要在两者间取平衡。
-- **Prefill vs Decode 的争抢**：新请求的 Prefill 是 Compute Bound 的重活，如果某一步塞进一个超长 Prompt 的 Prefill，会明显拖慢同批 Decode 请求的出字速度（TPOT 抖动）。这个问题正是下一节 **Chunked Prefill** 要解决的——把长 Prefill 切块，避免它一次性霸占整个 step。
+- **吞吐 vs 延迟**：拐点（约 295 Token）以内，多塞请求只涨吞吐、不涨 TPOT；过了拐点，吞吐不再涨，每步变长，所有人的 TPOT 一起变差。
+- **Prefill vs Decode 的争抢**：新请求的 Prefill 是 Compute Bound 的重活，如果某一步塞进一个超长 Prompt 的 Prefill，会明显拖慢同批 Decode 请求的出字速度（TPOT 抖动）。[第 6 章](06-chunked-prefill.md)的 Chunked Prefill 把长 Prefill 切块，每步只放一块。
 - **公平性 vs 效率**：先来的请求是否优先？长请求会不会被短请求反复插队饿死？调度策略需要在整体效率和请求间公平之间做取舍。
 
 **注意**：Continuous Batching 让延迟指标变得**对负载敏感**。低负载时批次小、延迟低；高负载时批次变大、排队变长，P95/P99 尾延迟会明显上升。做容量规划时，一定要在**目标并发下**压测延迟，而不是看空载数据。
@@ -240,7 +240,7 @@ Continuous Batching 虽好，但调度器面对的是一组相互冲突的目标
 
 | 队列 | 结构 | 操作 |
 | --- | --- | --- |
-| `waiting` | 双端队列，左边老、右边新 | 新请求 `append` 到右边；调度时 `peek` / `popleft` 左边；被抢占的请求 `appendleft` 放回队头，优先恢复 |
+| `waiting` | FCFS 下是双端队列，左边老、右边新；PRIORITY 下是按 `(priority, arrival_time)` 排序的堆 | 新请求 `append` 到右边；调度时 `peek` / `popleft` 左边；被抢占的请求 `appendleft` 放回队头，优先恢复 |
 | `running` | 普通 list | 新加入的请求 `append` 到尾部；抢占时从尾部 `pop` |
 
 `running` 没有用链表做 O(1) 删除，因为调度时要按下标遍历、抢占时只从尾部弹出，而且 running 里的请求数本来就不多，list 写起来简单，缓存局部性也好。
@@ -251,18 +251,22 @@ Continuous Batching 虽好，但调度器面对的是一组相互冲突的目标
 
 ### nano-vllm：一步处理一种阶段
 
-每一步都要做选择：这一步给新请求做 prefill，还是给老请求做 decode？
+每一步都要做选择：这一步给新请求做 Prefill，还是给老请求做 Decode？
 
 若始终优先 Decode，`running` 中有请求时新请求就难以进入，TTFT 可能很长，Batch 也会逐渐变小。
 
-这个简化实现通常先处理新请求的 Prefill，再让它加入 `running` 一起 Decode；代价是已有请求的出字可能短暂停顿。这是该实现的调度取舍。
+nano-vllm 先处理新请求的 Prefill，再让它加入 `running` 一起 Decode；代价是 Prefill 那一步里已有请求一个 Token 都不出。
 
 ### vLLM V1：Prefill 与 Decode 可以混排
 
-既然一步里两种都能放，问题就变成了：token 预算有限时，先满足谁？
+既然一步里两种都能放，问题就变成了：Token 预算有限时，先满足谁？
 
-decode 很便宜：每条序列只要 1 个 token。running 里有 50 条序列，也只用掉 50 个预算。prefill 很贵：一个 prompt 可能就要几千个 token。
+Decode 很便宜：每条序列只要 1 个 Token。`running` 里有 50 条序列，也只用掉 50 个预算。Prefill 很贵：一个 Prompt 可能就要几千个 Token。
 
 所以 V1 先给 running 里每条序列扣掉 1 个 Token 的预算，保证老请求每步都能出一个字；剩下的大部分预算再给新请求做 Prefill，放不下就分块。
 
 结果是两边都照顾到了：老请求每步都前进，新请求也在同一步里开始 Prefill。这里「先 Decode」的意思不是让新请求等着，而是先扣掉 Decode 那一小部分预算。
+
+## 小结
+
+每一步里，新请求的 Prefill 都要把整段 Prompt 从头算一遍：一个 2000 Token 的 Prompt 约 32 ms。如果前一个请求刚算过同样的 System Prompt，这部分 KV 其实已经在显存里了。怎么找到并复用它，是[第 5 章](05-prefix-cache.md)的内容。

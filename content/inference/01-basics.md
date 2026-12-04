@@ -1,5 +1,11 @@
 # 推理基础与性能指标
 
+一次推理分两段：先把整段 Prompt 一次读进模型（Prefill），再一个 Token 一个 Token 地往外生成（Decode）。两段的耗时差得很远。
+
+> **例子**（H100 SXM、8B BF16）：一个 2000 Token 的 Prompt，Prefill 一次前向算完，约 2000 × 16 GFLOP ÷ 989 TFLOP/s ≈ 32 ms。之后每生成 1 个 Token 都要再跑一次前向，每次至少 4.8 ms，生成 500 个 Token 约 500 × 4.8 ms = 2.4 s。用户等第一个字的时间主要花在前者，等完整回答的时间主要花在后者。
+
+16 GFLOP 是每个 Token 的计算量（8B 参数 × 每个参数 2 FLOP）；4.8 ms 是把 16 GB 权重从显存读一遍的时间（16 GB ÷ 3.35 TB/s），Decode 每一步都要读这一遍，推导见[第 4 章](04-continuous-batching.md#为什么多一个请求几乎不变慢decode-的步长下限)。本章先说清这两段各做什么、各用什么指标衡量，再看 Decode 的瓶颈在哪。
+
 ## Prefill、Decode 与 KV Cache
 
 Prefill 并行处理输入 Prompt，是 TTFT（Time to First Token，首 Token 延迟）的主要组成部分；Decode 逐 Token 生成输出，通常用 TPOT（Time per Output Token，平均每个后续输出 Token 的耗时）衡量。
@@ -7,9 +13,9 @@ Prefill 并行处理输入 Prompt，是 TTFT（Time to First Token，首 Token �
 KV Cache 的生命周期：
 
 - **分配**：请求进入后，引擎按需为 KV Cache 分配显存；具体粒度取决于缓存管理方式。
-- **填充**：Prefill 阶段一次性把整段 Prompt 的 K、V 算出来写进缓存；Decode 每步再追加 1 个 Token 的 K、V
-- **使用**：每一步 Decode 都要读取全部历史 KV 来算 Attention
-- **释放**：请求生成结束（EOS 或达到长度上限），显存归还
+- **填充**：Prefill 阶段一次性把整段 Prompt 的 K、V 算出来写进缓存；Decode 每步再追加 1 个 Token 的 K、V。
+- **使用**：每一步 Decode 都要读取全部历史 KV 来算 Attention。
+- **释放**：请求生成结束（生成了 EOS，即 End of Sequence 结束符，或达到长度上限），显存归还
 
 如果不保存 KV，每生成一个 Token，都要重新计算已有上下文的 K、V；KV Cache 用显存换掉了这部分重复计算。
 
@@ -39,7 +45,7 @@ $$
 2\times32\times8\times128\times2\ \text{Bytes}=128\ \text{KiB}
 $$
 
-一条 4096 Token 的序列就要 512 MiB。如果要同时服务 64 条这样的序列，KV Cache 需要 32 GiB，比 16 GiB 的 BF16 权重还大。**KV Cache 能放多少，基本决定了能同时服务多少请求**，后面几章的显存管理都围绕它展开。
+一条 4096 Token 的序列就要 512 MiB。如果要同时服务 64 条这样的序列，KV Cache 需要 32 GiB，比 16 GB 的 BF16 权重还大。**KV Cache 能放多少，基本决定了能同时服务多少请求**，后面几章的显存管理都围绕它展开。
 
 ## Prefill 里 Token 之间的依赖
 
@@ -82,9 +88,9 @@ $$
 - **分布要一致**：训练时每个位置在每一层都只见过前文。拿掉 Mask，前面 Token 的表示就变成模型从没见过的东西，偏差逐层叠加；最后一个 Token 从第 2 层开始读到的 V 也会被带歪。
 - **Cache 要一致**：Prefill 写进 Cache 的 KV，必须和逐个生成时算出的完全一样，后面的 Decode 才能接着用。
 
-**Decode 为什么不用**：唯一的 Q 就是最后一个位置，Cache 里没有任何「未来」Token，Mask 全为 true，加了等于没加。Decode 真正需要的是**长度限制**：PagedAttention、varlen FlashAttention 这类 Kernel 给每个请求传一个 `seq_len`，读到这个长度就停，不会读到 Padding 或别人的 KV。
+**Decode 为什么不用**：唯一的 Q 就是最后一个位置，Cache 里没有任何「未来」Token，Mask 全为 true，加了等于没加。Decode 需要的是**长度限制**。一个 Batch 里各请求的上下文长度不同，Attention 的 Kernel（在 GPU 上执行的一个函数）给每个请求传一个 `seq_len`，读到这个长度就停，不会读到补齐用的 Padding 或别的请求的 KV。PagedAttention（第 3 章）和支持变长输入的 varlen FlashAttention 都是这样做的。
 
-**实现上**：Mask 一般不会真的构造成矩阵，而是 Kernel 里一个 `j <= i` 的判断。FlashAttention 还会直接跳过整块都被 Mask 掉的 Tile，省下约一半计算。
+**实现上**：Mask 一般不会真的构造成矩阵，而是 Kernel 里一个 `j <= i` 的判断。FlashAttention 把 $QK^\top$ 切成小块（Tile）逐块计算，完全落在对角线上方的块直接跳过；对角线上方正好是一半，所以省下约一半计算。
 
 **KV Cache 之所以成立，靠的就是 Causal Mask。** 前面的 Token 不依赖后面的，所以它的 KV 一算出来就固定了，可以缓存，也可以分块算。
 
@@ -92,18 +98,15 @@ $$
 
 ## GQA 与 KV 头数
 
-若分组大小 `G = 4`，每 4 个 Query 头共享一组 K/V 头。MHA 中 `H_q = H_kv`；GQA 中 `H_q = G × H_kv`；MQA 则只有一个 KV 头。
+上面公式里用的是 KV 头数 $H_{kv}$，而不是 Query 头数，因为很多模型让几个 Query 头共用一组 K、V：
 
-**关键点**：KV Cache 大小与 KV 头数成正比。若 Query 头数为 32、KV 头数为 8，其他条件不变时，相比 32 个 KV 头的 MHA，缓存约降至 **1/4**。GQA/MQA 减少显存占用，但效果和性能仍需按模型评估。
+| 结构 | 全称 | 头数关系 |
+| --- | --- | --- |
+| MHA | Multi-Head Attention | 每个 Query 头有自己的 K、V：$H_q = H_{kv}$ |
+| GQA | Grouped-Query Attention | 每 $G$ 个 Query 头共用一组 K、V：$H_q = G \times H_{kv}$ |
+| MQA | Multi-Query Attention | 所有 Query 头共用一组 K、V：$H_{kv} = 1$ |
 
-## KV Cache 的碎片化
-
-早期系统给每个请求按最大长度预留一段连续显存，会造成两类浪费：
-
-- **内部碎片**：请求实际只生成了 100 个 Token，却按 2048 预留，剩下的空间全部空占。
-- **外部碎片**：不同请求的预留区之间留下的空隙大小不一，凑不成一整块可用空间。
-
-碎片化让 KV Cache 的实际利用率大打折扣。这正是 vLLM 的 [PagedAttention](03-paged-attention.md) 要解决的核心问题：把连续大块换成操作系统式的分页管理。
+KV Cache 大小与 KV 头数成正比。Llama-3-8B 有 32 个 Query 头、8 个 KV 头（$G = 4$），每 Token 的 KV 是 128 KiB；如果是 32 个 KV 头的 MHA，就是 512 KiB。KV 头数是训练时定下的模型结构，推理侧改不了。
 
 ## 性能指标
 
@@ -117,7 +120,7 @@ $$
 
 输出长度为 `N ≥ 1` 时，若 TPOT 取后续 Token 间隔的平均值，则 `E2E latency = TTFT + (N - 1) × TPOT`。短输出通常更受 TTFT 影响，长输出则更受 TPOT 影响。
 
-所以先测清楚自己业务的输入、输出长度分布，再谈优化。
+所以输入、输出长度的分布决定了该先优化 TTFT 还是 TPOT。
 
 ### 吞吐
 
@@ -133,17 +136,17 @@ $$
 
 ### 尾延迟与 Goodput
 
-平均延迟是最容易骗人的指标。真实流量下，少数请求可能慢得离谱，而平均值把它们藏了起来。所以生产环境更看**尾延迟**
+平均延迟会掩盖少数很慢的请求：100 个请求里 99 个 1 s、1 个 30 s，平均是 1.29 s，但那个用户等了 30 s。所以生产环境更看**尾延迟**：
 
 - **P95 / P99**：95% / 99% 的请求比它快。用户投诉往往来自这部分慢请求。
 
-**Goodput（有效吞吐）** 比原始 QPS 更贴近真实价值：它只统计**满足 SLO（例如 TTFT < 1s 且 TPOT < 50ms）的那部分请求的吞吐**。一个系统 QPS 很高但大部分请求都超时，Goodput 就很低。
+**Goodput（有效吞吐）** 只统计满足 SLO（Service Level Objective，服务对延迟的承诺，例如 TTFT < 1 s 且 TPOT < 50 ms）的那部分请求的吞吐。一个系统 RPS 很高但大部分请求都超时，Goodput 就很低。
 
 ## Decode 的性能瓶颈
 
-小 Batch 的 Decode 往往受显存带宽限制（推导见 [Roofline](../performance/roofline.md)）：以 FP16/BF16 线性层为例，单 Token 对每个权重约做一次乘加（约 2 FLOPs），读取一个 2 字节权重，忽略激活和缓存流量时，权重相关算术强度约为 **1 FLOP/Byte**。这只是简化估算，不能据此直接推断整卡利用率。
+小 Batch 的 Decode 受显存带宽限制。以 BF16 线性层为例，单 Token 对每个权重做一次乘加（2 FLOP），读取一个 2 字节权重，忽略激活和 KV 的读写时，算术强度（每读 1 Byte 做多少 FLOP）约为 **1 FLOP/Byte**。H100 要做到约 295 FLOP/Byte 才能把算力用满（989 ÷ 3.35，见 [Roofline](../performance/roofline.md#屋顶与屋脊点)），所以单 Token 的 Decode 只用上了不到 1% 的算力。
 
-将多个请求组成 Batch 后，线性层计算可看作 `[B, D] × [D, D]`；多个 Token 复用同一批权重，通常能提高吞吐。收益会受 KV 读取、Batch 大小、Kernel 和硬件限制。
+将 $B$ 个请求组成 Batch 后，线性层计算是 `[B, D] × [D, D]`，读一次权重做 $B$ 份计算，算术强度约为 $B$ FLOP/Byte。每个请求还要读自己的 KV，这部分不能共享，所以长上下文时 $B$ 带来的收益会打折扣（第 4 章有具体算例）。
 
 1. **Batching**：同一次前向让多个 Decode Token 分摊权重读取，通常提高系统吞吐；Batch 过大也会拉长单步耗时及排队时间。
 2. **Weight-only [量化](../quantization/basics.md)**：仅比较原始权重，INT4 的位宽是 FP16 的 **1/4**。实际节省和加速还受量化元数据、反量化、KV 访问与 Kernel 实现影响。
@@ -156,4 +159,13 @@ $$
 | Sampling    | 从输出分布按 Temperature/Top-p 等采样下一个 Token       | GPU，轻量          | 复杂采样或约束解码略增开销  |
 | Detokenize  | 把 Token ID 拼回可读文本，流式返回                      | CPU 任务           | 与主循环争抢 CPU            |
 
-Tokenize / Detokenize 是 **CPU 任务**，却容易被忽视。当 GPU 优化到位后，CPU 上的这些环节反而可能成为新瓶颈——这正是 vLLM V1、SGLang 用多进程把它们和 GPU 核心循环重叠起来的原因，详见[第 10 章](10-cpu-overhead.md)。
+Tokenize / Detokenize 跑在 CPU 上。GPU 一步只要几毫秒时，CPU 上的这些环节可能跟不上，vLLM V1、SGLang 因此用多进程让它们和 GPU 循环并行，详见[第 10 章](10-cpu-overhead.md)。
+
+## KV Cache 的碎片化
+
+早期系统给每个请求按最大长度预留一段连续显存，会造成两类浪费：
+
+- **内部碎片**：请求实际只生成了 100 个 Token，却按 2048 预留，95% 的预留空间空着。按每 Token 128 KiB 算，2048 个 Token 是 256 MiB，其中约 243 MiB 没用上。
+- **外部碎片**：不同请求的预留区之间留下的空隙大小不一，凑不成一整块可用空间。
+
+本章第一节算过，KV Cache 能放多少决定了能同时服务多少请求，被碎片浪费掉的显存就是少服务的请求。vLLM 的 [PagedAttention](03-paged-attention.md) 用操作系统式的分页管理代替连续大块来解决这个问题，第 3 章先算一张卡的显存账本，再讲分页。第 2 章先把 vLLM 跑起来。

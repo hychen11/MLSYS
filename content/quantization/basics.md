@@ -35,9 +35,9 @@ FP32 仍有它的位置：混合精度训练中，大部分矩阵乘用 BF16/FP1
 
 ## 量化为什么能加速
 
-这是 MLSys 视角下最关键的一点，要和 [Roofline](../performance/roofline.md) 联系起来看：
+要和 [Roofline](../performance/roofline.md) 联系起来看：
 
-- **Decode 是 Memory-bound**：每生成一个 Token 都要把全部权重从 HBM 读一遍。权重压到 INT4，搬运量就降到 FP16 的约 1/4，这是 **W4A16**（权重 4 bit、激活 16 bit）的收益来源。计算时权重在寄存器里反量化回 FP16，矩阵乘本身还是 FP16。
+- **Decode 是 Memory-bound**：每生成一个 Token 都要把全部权重从 HBM 读一遍。权重压到 INT4，搬运量就降到 FP16 的约 1/4，这是 **W4A16**（权重 4 bit、激活 16 bit）的收益来源。以 8B 模型为例：BF16 权重 16 GB，读一遍 4.8 ms；INT4 加上每 128 个权重一个 16 bit 的 scale，平均每个权重 4 + 16/128 ≈ 4.1 bit，约 4.1 GB，读一遍约 1.2 ms（H100，3.35 TB/s）。计算时权重在寄存器里反量化回 FP16，矩阵乘本身还是 FP16。
 - **Prefill 和大 Batch 是 Compute-bound**：只压缩权重没用，必须让矩阵乘本身跑在 INT8 / FP8 / FP4 Tensor Core 上，这就需要 **W8A8** 这类权重和激活都量化的方案。
 
 ## 量化的基本原理
@@ -65,17 +65,17 @@ $$
 
 从粗到细依次是 per-tensor、per-channel、per-group（例如沿输入维每 128 个元素一组）、per-token。
 
-细粒度的意义在于对付 outlier：一个超大值会把整组的 scale 撑大，组内其他值都只能落在少数几个格子上。粒度越细，一个 outlier 波及的范围越小，代价是要存更多 scale。
+细粒度的意义在于对付 outlier（远大于同组其他值的离群值）：一个超大值会把整组的 scale 撑大，组内其他值都只能落在少数几个格子上。粒度越细，一个 outlier 波及的范围越小，代价是要存更多 scale。
 
 ### 量化谁
 
-常见写法是 W$x$A$y$，例如 W4A16、W8A8、W4A8，另外还有 KV Cache 量化。下面这个推导值得亲手写一遍：
+常见写法是 W$x$A$y$，例如 W4A16、W8A8、W4A8，另外还有 KV Cache 量化（[第 9 章](../inference/09-cache-aware-routing.md#kv-的显存成本)）。权重和激活都量化时，矩阵乘可以这样拆：
 
 $$
 Y=XW^\top \approx \operatorname{diag}(s_x)\,(X_q W_q^\top)\,\operatorname{diag}(s_w)
 $$
 
-其中 $s_x$ 是 per-token 的 scale，$s_w$ 是 per-output-channel 的 scale。中间的 $X_q W_q^\top$ 是纯粹的 INT8×INT8→INT32 GEMM，两侧的 scale 可以放进 GEMM 的 epilogue 里处理。
+其中 $s_x$ 是 per-token 的 scale，$s_w$ 是 per-output-channel 的 scale。中间的 $X_q W_q^\top$ 是纯粹的 INT8×INT8→INT32 GEMM，两侧的 scale 可以放进 GEMM 的 epilogue（矩阵乘算完、结果写回显存之前顺手做的逐元素操作）里处理，不需要额外的 Kernel。
 
 **如果 scale 落在规约维 $K$ 上**（也就是激活做 per-input-channel 量化），它就没法从矩阵乘里提出来，也就无法用整数 GEMM 加速。而激活的 outlier 恰恰集中在少数几个 input channel 上——这正是激活难量化的系统层面原因，也是 [SmoothQuant](#smoothquant) 要解决的问题。
 

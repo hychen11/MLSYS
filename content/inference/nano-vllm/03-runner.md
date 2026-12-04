@@ -72,7 +72,7 @@ flowchart LR
 
 `ModelRunner.__init__` 在引擎启动时按固定顺序做准备：
 
-1. 用 NCCL 初始化进程组，绑定本 rank 的 GPU，把默认 dtype 设为模型的 dtype（Qwen3-0.6B 是 BF16）。
+1. 用 NCCL（NVIDIA 的多卡通信库，提供 `all_reduce`、`gather` 等操作）初始化进程组，绑定本 rank 的 GPU，把默认 dtype 设为模型的 dtype（Qwen3-0.6B 是 BF16）。
 2. 构造 `Qwen3ForCausalLM` 并从 safetensors 加载权重。
 3. `warmup_model`：跑一次最大规模的 Prefill，测出激活显存的峰值。
 4. `allocate_kv_cache`：把剩余显存切成 KV 块。
@@ -157,4 +157,17 @@ nano-vllm 只对 Decode 捕获 CUDA Graph。`run_model()` 在 Prefill、`enforce
 
 捕获尺寸为 `[1, 2, 4, 8]` 加上不超过 `min(max_num_seqs, 512)` 的所有 16 的倍数。实际 Batch 为 13 时按 16 的图重放，多出来的 3 个位置 `slot_mapping` 设为 `-1`，避免写入无效 KV。
 
-这里描述的是 nano-vllm 的实现，vLLM 的图模式更复杂（Piecewise、Full 等），见[第 7 章](../07-graph-optimization.md)。
+这里描述的是 nano-vllm 的实现，vLLM 的图模式更复杂（Piecewise、Full 等），见[第 7 章](../07-graph-optimization.md#piecewise-cuda-graph)。
+
+## 和前面各章的对应
+
+| 机制 | 讲原理的章节 | nano-vllm 里的位置 |
+| --- | --- | --- |
+| 分页 KV、按需分块 | [第 3 章](../03-paged-attention.md) | `BlockManager`，`kvcache_block_size = 256` |
+| 前缀缓存 | [第 5 章](../05-prefix-cache.md) | `postprocess()` 给写满的块算哈希 |
+| 调度与抢占 | [第 4 章](../04-continuous-batching.md) | `Scheduler`，同一步只跑 Prefill 或只跑 Decode |
+| Chunked Prefill | [第 6 章](../06-chunked-prefill.md) | 只允许本批第一条请求分块 |
+| CUDA Graph | [第 7 章](../07-graph-optimization.md) | 只对 Decode 捕获，Batch ≤ 512 |
+| 多进程 | [第 10 章](../10-cpu-overhead.md) | 只用于 TP worker，Tokenize 和调度仍在主进程 |
+
+没有实现的：Prefill 与 Decode 混排、投机解码（第 8 章）、Overlap 调度（第 10 章）、top-k / top-p 采样。

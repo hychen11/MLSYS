@@ -103,13 +103,14 @@
   overflow: hidden;
 }
 
-/* 引用块 */
+/* 引用块：全书的「> **例子**」算例都放在这里，是正文的一部分，
+   所以用正文颜色而不是浅灰色（灰色只留给旁注） */
 .md-typeset blockquote {
   border-left: 3px solid var(--md-accent-fg-color);
   background: var(--md-accent-fg-color--transparent);
   padding: 0.4em 1em;
   border-radius: 0 6px 6px 0;
-  color: var(--md-default-fg-color--light);
+  color: var(--md-default-fg-color);
 }
 
 /* ============================================================

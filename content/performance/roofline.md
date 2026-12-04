@@ -36,7 +36,7 @@ $$
 - $AI < AI_{\text{critical}}$：理论上 Memory-bound，加算力没用，要减少访存或提升带宽利用率。
 - $AI > AI_{\text{critical}}$：理论上 Compute-bound，要提高计算效率（例如用上 Tensor Core）。
 
-**例**：某 GPU 峰值算力 100 TFLOPS、带宽 1 TB/s，则 $AI_{\text{critical}} = 100\ \text{FLOP/Byte}$。一个 AI = 100 的 Kernel 恰好落在屋脊点上，两种资源的理论限制相等。
+> **例子**：某 GPU 峰值算力 100 TFLOPS、带宽 1 TB/s，则 $AI_{\text{critical}} = 100\ \text{FLOP/Byte}$。一个 AI = 100 的 Kernel 恰好落在屋脊点上，两种资源的理论限制相等。
 
 几张常见卡的屋脊点（BF16 稠密 Tensor Core 峰值 / HBM 带宽，取官方规格的近似值）：
 
@@ -45,7 +45,7 @@ $$
 | A100 SXM 80GB | 312 TFLOPS | 2.0 TB/s | ≈ 153 |
 | H100 SXM | 989 TFLOPS | 3.35 TB/s | ≈ 295 |
 
-新一代 GPU 的算力增长通常快于带宽增长，屋脊点不断右移，越来越多的算子会落入 Memory-bound 区。
+从 A100 到 H100，算力涨了 989 ÷ 312 ≈ 3.2 倍，带宽只涨了 3.35 ÷ 2.0 ≈ 1.7 倍，屋脊点从 153 右移到 295。同一个算子在新卡上更容易落进 Memory-bound 区。
 
 ### 峰值算力怎么来
 
@@ -105,6 +105,15 @@ $$
 3. **对照实验**：优化访存后性能明显提升，说明存在访存瓶颈；提高计算效率后显著加速，则受计算瓶颈限制。
 
 ## Nsight Compute 常用指标
+
+先交代几个 GPU 执行上的名词，下表要用：
+
+- **SM**（Streaming Multiprocessor）：GPU 上做计算的单元，H100 SXM 有 132 个。一个 Kernel 的线程块被分到各个 SM 上执行。
+- **Warp**：32 个线程组成一组，执行同一条指令。SM 调度的单位是 Warp，不是单个线程。
+- **Occupancy**：一个 SM 上同时驻留的 Warp 数，占它能容纳上限的比例。驻留的 Warp 越多，一个 Warp 等数据时越容易换另一个上来执行。
+- **Stall**：Warp 因为在等什么（数据、上一条指令的结果、同步）而发不出指令。
+- **L2**：全片共享的缓存（H100 为 50 MB），在 HBM 和 SM 之间。
+- **合并访存（Coalescing）**：一个 Warp 的 32 个线程读相邻地址时，硬件把它们合成少数几次内存事务。
 
 | 指标 | 含义 | 如何理解 |
 | --- | --- | --- |

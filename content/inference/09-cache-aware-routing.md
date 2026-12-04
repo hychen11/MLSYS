@@ -7,7 +7,7 @@
 
 本章把这两件事串起来：先看 KV 显存成本和命中率怎么衡量，再看 KV Pool 和分层缓存，最后讲集群层面的 Cache-aware Routing。
 
-!!! abstract "一句话总结"
+!!! abstract "本章的四件事"
     | 技术 | 解决什么 |
     | --- | --- |
     | KV 量化（FP8 / FP4） | 每个 Token 的 KV 太贵 |
@@ -20,7 +20,7 @@
 单个 Token 的 KV 占用（推导见 [推理基础](01-basics.md#prefilldecode-与-kv-cache)）：
 
 $$
-M_{\text{token}} = 2 \times L \times H_{kv} \times D_{\text{head}} \times P
+M_{\text{Token}} = 2 \times L \times H_{kv} \times D_{\text{head}} \times P
 $$
 
 其中 $L$ 为层数，$H_{kv}$ 为 KV 头数，$D_{\text{head}}$ 为头维度，$P$ 为每个元素的字节数，2 对应 K 和 V。
@@ -33,7 +33,7 @@ KV 精度和权重精度**相互独立**：权重是 BF16 的模型，KV 也可�
 | FP8 | 1 | 50% | 需要 scale，精度损失通常较小 |
 | FP4 | 0.5 | 25% | 量化 / 反量化开销更明显，需要按模型评估精度 |
 
-省下来的显存直接变成更大的 KV Pool：能同时跑更多请求，也能留住更多可复用的前缀。
+> **例子**（H100、8B）：KV 存成 FP8，每 Token 从 128 KiB 降到 64 KiB，同样 55 GB 的 KV Pool（[第 3 章](03-paged-attention.md#显存账本)）能放的 Token 从约 42 万变成约 84 万：能同时跑更多请求，也能留住更多可复用的前缀。
 
 ## 命中率怎么算
 
@@ -77,13 +77,17 @@ GPU KV Pool
 
 - 按 LRU / LFU 等策略驱逐 Cached Prefix；
 - 活跃请求引用的 KV 不能驱逐；
-- 分层缓存（如 SGLang 的 **HiCache**）把被驱逐的 KV 下放到 CPU DRAM 甚至更下层存储，再次命中时拷回 GPU，比重新 Prefill 便宜。
+- 分层缓存（如 SGLang 的 **HiCache**）把被驱逐的 KV 下放到 CPU 内存甚至 SSD，再次命中时拷回 GPU。
+
+> **例子**：一段 8000 Token 的前缀，KV 是 8000 × 128 KiB ≈ 1.05 GB。从 CPU 内存经 PCIe 5.0 x16（单向约 64 GB/s）拷回约 16 ms；重新 Prefill 约 8000 × 16 GFLOP ÷ 989 TFLOP/s ≈ 129 ms。
 
 所以一张卡能「记住」多少历史请求，取决于：上下文长度、KV 精度、前缀共享程度和 KV Pool 容量。
 
 ## Cache-aware Routing
 
 单机的 RadixAttention 只能复用**本卡**上的 KV。多 Worker 集群里，如果 Router 只做轮询或者按负载分配，同一个会话的连续请求很可能落到不同的 Worker 上，每次都要从头 Prefill。
+
+> **例子**（H100、8B）：一个用户第二轮对话带着 4000 Token 的历史。发到缓存了这段历史的 Worker，只需 Prefill 新问题，一步约 4.8 ms；发到别的 Worker，要重算 4000 Token，约 65 ms。
 
 Cache-aware Routing 的目标：**把前缀相同的请求，尽量送到已经缓存了这段前缀的 Worker。**
 
@@ -184,7 +188,9 @@ SGLang 的 Router（`cache_aware` 策略）早期属于近似索引：在 Router
 2. **KV 量化**：降低每个 Token 的 KV 显存成本。
 3. **HiCache 等分层缓存**：GPU KV Pool 不够时往 CPU / 存储扩容。
 4. **Cache-aware Routing**：多 Worker 之间的缓存局部性。
-5. 生产级 Router 不只找最长前缀，还要兼顾负载、显存，以及 Cache Metadata 的一致性。
+5. 生产级 Router 不只找最长前缀，还要兼顾负载、显存，以及 Router 记录的缓存信息和 Worker 实际状态是否一致。
+
+第 1 章到这里都在讲 GPU 上的时间。Router 要先 Tokenize、算哈希，引擎里的调度、Detokenize 也都在 CPU 上的 Python 里跑。GPU 一步只要几毫秒时，这些 CPU 工作会让 GPU 空等，见[第 10 章](10-cpu-overhead.md)。
 
 !!! question "值得深入的方向"
     **Session-aware + Prefix-aware + Load-aware 的联合调度**：怎样让 Agent 的连续请求尽量命中已有的 KV Cache，同时不让请求过度集中到少数几张 GPU 上？

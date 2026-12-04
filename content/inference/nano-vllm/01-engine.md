@@ -1,6 +1,6 @@
 # nano-vllm（一）：接口与引擎主循环
 
-[nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) 用约一千行 Python 实现了一个可用的推理引擎，包含 PagedAttention 式的块管理、前缀缓存、张量并行和 CUDA Graph，在小模型上的吞吐接近 vLLM。它去掉了 vLLM 大量的工程分支，很适合拿来把前面几章的概念对应到代码。
+[nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) 用约 1200 行 Python 实现了一个可用的推理引擎，包含 PagedAttention 式的块管理、前缀缓存、张量并行和 CUDA Graph，在小模型上的吞吐接近 vLLM。它去掉了 vLLM 大量的工程分支，很适合拿来把前面几章的概念对应到代码。
 
 这一部分分三页：
 
@@ -58,11 +58,11 @@ flowchart LR
 
 **第二层：引擎层（`engine/llm_engine.py`）**
 
-`LLMEngine` 持有调度器、模型执行器和分词器，跑一个循环：**从调度器拿一批序列 → 交给执行器做一次前向并采样出下一个 token → 把结果写回序列状态**，直到所有请求结束。
+`LLMEngine` 持有调度器、模型执行器和分词器，跑一个循环：**从调度器拿一批序列 → 交给执行器做一次前向并采样出下一个 Token → 把结果写回序列状态**，直到所有请求结束。
 
 **第三层：调度层（`scheduler.py` + `sequence.py` + `block_manager.py`）**
 
-这一层决定「这一步跑谁、它们的 KV 放哪儿」。`Scheduler` 决定本轮是 prefill 还是 decode、把哪些序列拼成一个 batch；`Sequence` 跟踪每条请求的 token、已缓存长度和状态；`BlockManager` 按 PagedAttention 的思路给 KV 分配物理块。这一层**只管资源分配与生命周期，不碰矩阵乘法**，所以 `BlockManager` 放在 `engine/` 而不是 `layers/`。
+这一层决定「这一步跑谁、它们的 KV 放哪儿」。`Scheduler` 决定本轮是 Prefill 还是 Decode、把哪些序列拼成一个 Batch；`Sequence` 跟踪每条请求的 Token、已缓存长度和状态；`BlockManager` 按 PagedAttention 的思路给 KV 分配物理块。这一层**只管资源分配与生命周期，不碰矩阵乘法**，所以 `BlockManager` 放在 `engine/` 而不是 `layers/`。
 
 **第四层：执行层（`model_runner.py` + `models/qwen3.py` + `layers/*`）**
 
@@ -70,12 +70,12 @@ flowchart LR
 
 ![nano-vllm 的推理调用流程](../../assets/nano-vllm-flow.png)
 
-1. 用户调用 `llm.generate(prompts, sampling_params)`。prompt 可以是字符串，也可以是已经编码好的 token id 列表；字符串由 `add_request` 内部的 HuggingFace 分词器编码。
-2. `add_request` 为每条 prompt 创建一个 `Sequence`，放进 `Scheduler` 的 `waiting` 队列。
-3. 主循环每执行一次 `step()`：`Scheduler` 根据 Token Budget 和 KV 余量选出本轮要跑的序列，并标记这是一次 **prefill**（处理 prompt）还是 **decode**（逐 token 生成）。
+1. 用户调用 `llm.generate(prompts, sampling_params)`。Prompt 可以是字符串，也可以是已经编码好的 Token ID 列表；字符串由 `add_request` 内部的 HuggingFace 分词器编码。
+2. `add_request` 为每条 Prompt 创建一个 `Sequence`，放进 `Scheduler` 的 `waiting` 队列。
+3. 主循环每执行一次 `step()`：`Scheduler` 根据 Token Budget 和 KV 余量选出本轮要跑的序列，并标记这是一次 **Prefill**（处理 Prompt）还是 **Decode**（逐 Token 生成）。
 4. `ModelRunner` 把这批序列转成 GPU 张量，写好全局 `Context`，跑一遍 `Qwen3`。前向过程中 `Attention` 把新算出的 K/V 存进 KV Cache，再用 FlashAttention 算注意力。
-5. 模型输出的 hidden state 过 `ParallelLMHead` 得到 logits，`Sampler` 按温度采样出下一个 token。
-6. `Scheduler.postprocess` 把新 token 写回对应 `Sequence`，判断是否命中 EOS 或达到 `max_tokens`。结束的序列释放 KV 块，未结束的留到下一轮 decode。
+5. 模型输出的 hidden state 过 `ParallelLMHead` 得到 logits，`Sampler` 按温度采样出下一个 Token。
+6. `Scheduler.postprocess` 把新 Token 写回对应 `Sequence`，判断是否命中 EOS 或达到 `max_tokens`。结束的序列释放 KV 块，未结束的留到下一轮 Decode。
 7. 所有序列结束后，`generate` 按 `seq_id` 排序还原请求顺序，解码成字符串返回。
 
 ## `generate` 调用流程
@@ -143,7 +143,7 @@ def __post_init__(self):
 
 `@dataclass` 会生成 `__init__()`；`__post_init__()` 则在初始化后执行校验和派生字段的设置。
 
-**`kvcache_block_size = 256`**：每个 KV 块装多少个 token。块越大，块表（Block Table）越短、管理开销越小，但最后一块没填满造成的内部碎片也越大。`% 256 == 0` 这条断言来自底层算子的要求：flash-attn 的 `flash_attn_with_kvcache` 文档写明，传入 `block_table`（分页 KV）时 `page_block_size` 必须是 256 的倍数。nano-vllm 的 decode 路径和前缀命中的 prefill 路径都通过 `block_table` 读分页 KV，所以块大小只能取 256、512 这类值，256 是允许的最小值，不是在碎片和开销之间挑出来的折中。
+**`kvcache_block_size = 256`**：每个 KV 块装多少个 Token。块越大，块表（Block Table）越短、管理开销越小，但最后一块没填满造成的内部碎片也越大。`% 256 == 0` 这条断言来自底层算子的要求：flash-attn 的 `flash_attn_with_kvcache` 文档写明，传入 `block_table`（分页 KV）时 `page_block_size` 必须是 256 的倍数。nano-vllm 的 Decode 路径和前缀命中的 Prefill 路径都通过 `block_table` 读分页 KV，所以块大小只能取 256、512 这类值，256 是允许的最小值，不是在碎片和开销之间挑出来的折中。
 
 `256` 是这里讨论的 nano-vllm 版本的默认值；它与 vLLM 的块大小配置相互独立。
 
@@ -169,7 +169,7 @@ class SamplingParams:
 ```
 
 - **`temperature`**：温度，控制采样随机性。
-- **`max_tokens`**：最多生成多少个 token，默认 `64`（示例里显式设成了 `256`）。它既是停止条件，也用于 benchmark 时固定生成量。
+- **`max_tokens`**：最多生成多少个 Token，默认 `64`（示例里显式设成了 `256`）。它既是停止条件，也用于 benchmark 时固定生成量。
 - **`ignore_eos`**：是否忽略 EOS 继续生成。`bench.py` 把它设为 `True`，保证每条序列都生成满 `max_tokens`，吞吐数据才可比。
 
 **关键点**：`__post_init__` 断言温度必须大于 `1e-10`，也就是说 **nano-vllm 不支持贪心采样**（temperature=0）。它的 `Sampler` 只有一条随机采样路径：logits 除以温度后做 softmax，再用指数噪声取 argmax。温度为 0 时除法会出错，作者没有为这种情况单独写 argmax 分支，而是在入口处挡掉。想要接近确定性的输出，可以把温度设成一个很小的正数。
@@ -212,7 +212,7 @@ class LLMEngine:
 
 - **为什么用 `spawn` 而不是 Linux 默认的 `fork`**：CUDA 运行时不支持在 `fork` 出的子进程里重新初始化。父进程一旦初始化过 CUDA，`fork` 出的子进程再用 GPU 就会报错。`spawn` 启动的是全新的解释器进程，每个 rank 各自初始化自己的 GPU。
 - **主从进程靠共享内存 + `Event` 通信**：`rank>0` 的 `ModelRunner` 在子进程的 `__init__` 末尾进入循环，等待任务。主进程把方法名和参数 pickle 后写进共享内存，再 `set` 每个 worker 的 `Event` 通知它读取。细节见 [ModelRunner](03-runner.md)。
-- **分词器只在主进程**：编码和解码都是 CPU 任务，TP worker 只需要 token id，不需要各自加载一份分词器。
+- **分词器只在主进程**：编码和解码都是 CPU 任务，TP worker 只需要 Token ID，不需要各自加载一份分词器。
 - **`atexit` 清理**：退出时通过同一套 RPC 给子进程发 `"exit"`，再 `join` 回收，避免残留进程。
 
 **提示**：`Sequence.block_size = config.kvcache_block_size` 这一行容易被忽略。`Sequence` 用**类变量**记录块大小，所有序列共享同一个值，`num_blocks`、`last_block_num_tokens` 等属性都靠它计算。
@@ -248,9 +248,9 @@ def generate(self, prompts, sampling_params, use_tqdm=True):
             for ids in outputs]
 ```
 
-`seq_id` 由 `Sequence` 的类级计数器递增分配，所以按 `seq_id` 排序就等于按提交顺序排序。短 prompt 往往先结束，没有这一步排序，返回顺序会和输入对不上。
+`seq_id` 由 `Sequence` 的类级计数器递增分配，所以按 `seq_id` 排序就等于按提交顺序排序。短 Prompt 往往先结束，没有这一步排序，返回顺序会和输入对不上。
 
-**`add_request`**：把一条 prompt 变成一个 `Sequence` 放进调度器。prompt 可以是字符串（内部先 `encode`）也可以是现成的 token id 列表
+**`add_request`**：把一条 Prompt 变成一个 `Sequence` 放进调度器。Prompt 可以是字符串（内部先 `encode`）也可以是现成的 Token ID 列表
 
 ```python
 def add_request(self, prompt, sampling_params):
@@ -273,6 +273,6 @@ def step(self):
     return outputs, num_tokens
 ```
 
-**关键点**：`num_tokens` 用**正负号**区分阶段。prefill 时返回正数，即这一步实际计算的 token 总量（开启 chunked prefill 后可能只是 prompt 的一部分）；decode 时返回负的 batch 大小 `-len(seqs)`。`generate` 根据符号分别计算 Prefill 和 Decode 吞吐（tok/s）显示在进度条上。这一行的位置不能挪到 `postprocess` 之后，否则 `num_scheduled_tokens` 已经被清零，prefill 吞吐会一直显示为 0。
+**关键点**：`num_tokens` 用**正负号**区分阶段。Prefill 时返回正数，即这一步实际计算的 Token 总量（开启 Chunked Prefill 后可能只是 Prompt 的一部分）；Decode 时返回负的 Batch 大小 `-len(seqs)`。`generate` 根据符号分别计算 Prefill 和 Decode 吞吐（tok/s）显示在进度条上。这一行的位置不能挪到 `postprocess` 之后，否则 `num_scheduled_tokens` 已经被清零，Prefill 吞吐会一直显示为 0。
 
 循环里的分工是：**`model_runner.call("run", ...)` 负责怎么算，`scheduler` 负责算谁、算完怎么办**。`call` 在 TP=1 时就是普通的方法调用，TP>1 时还会把同一个调用广播给其他 rank。[下一页](02-model.md)展开模型执行层和关键算子。

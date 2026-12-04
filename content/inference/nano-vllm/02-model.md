@@ -39,7 +39,7 @@ class Qwen3DecoderLayer(nn.Module):
 
 ## RMSNorm
 
-RMSNorm 不做减均值操作，而是按均方根缩放。它比 LayerNorm 少一些计算，但两者并非在所有模型中都可直接互换。
+RMSNorm 不做减均值操作，只按均方根缩放，也没有偏置项，比 LayerNorm 少算一次均值。模型训练时用的是哪一种，推理时就只能用哪一种。
 
 nano-vllm 的 `RMSNorm` 有两个入口，均使用 `@torch.compile`。普通归一化的核心计算如下：
 
@@ -88,7 +88,7 @@ def forward(self, positions, query, key):
 ```
 
 - RoPE 只作用于 **Q 和 K**，不碰 V。位置信息只需要体现在注意力分数上，V 是被加权求和的内容。
-- `forward` 带了 `@torch.compile`。RoPE 是逐元素的小算子，编译后可以融合成少量 kernel，减少显存读写。nano-vllm 在 RMSNorm、RoPE、SiluAndMul 和 Sampler 这几个逐元素算子上都用了 `torch.compile`。
+- `forward` 带了 `@torch.compile`。RoPE 是逐元素的小算子，编译后可以融合成少量 Kernel，减少显存读写。nano-vllm 在 RMSNorm、RoPE、SiluAndMul 和 Sampler 这几个逐元素算子上都用了 `torch.compile`。
 - `get_rope` 带 `@lru_cache(1)`，参数相同时返回同一个对象，所以 28 层共享一份 `cos_sin_cache`，不会每层各存一张表。
 - 即使配置里有 `rope_scaling`，代码也只从中读取 `rope_theta`，没有实现 NTK / YaRN 等长度外推逻辑。
 
@@ -110,7 +110,7 @@ class SiluAndMul(nn.Module):
         return F.silu(gate) * up
 ```
 
-gate 和 up 合并成一个 Linear 再切，是因为一次大矩阵乘比两次小矩阵乘更能用满 GPU：输入 `x` 只读一次，kernel 启动次数也减半。QKV 合并成 `qkv_proj` 是同样的考虑。
+gate 和 up 合并成一个 Linear 再切，是因为一次大矩阵乘比两次小矩阵乘更能用满 GPU：输入 `x` 只读一次，Kernel 启动次数也减半。QKV 合并成 `qkv_proj` 是同样的考虑。
 
 ## 并行 Linear 族与张量并行
 
@@ -129,7 +129,7 @@ gate 和 up 合并成一个 Linear 再切，是因为一次大矩阵乘比两次
 
 Qwen3 的词表约 15 万行，Embedding 和 LMHead 的权重都很大，也要切。nano-vllm 把它们做成**词表并行**：每张卡只持有词表的一段。
 
-`VocabParallelEmbedding` 的 forward 要处理「某个 token 不属于本卡」的情况：
+`VocabParallelEmbedding` 的 forward 要处理「某个 Token 不属于本卡」的情况：
 
 ```python
 def forward(self, x):
@@ -143,7 +143,7 @@ def forward(self, x):
     return y
 ```
 
-每张卡都查一次表，但只有负责该 token 的卡查出非零向量，其余卡输出 0，`all_reduce` 求和后就是完整结果。TP=1 时两段 `if` 都跳过，退化成普通的 `F.embedding`。
+每张卡都查一次表，但只有负责该 Token 的卡查出非零向量，其余卡输出 0，`all_reduce` 求和后就是完整结果。TP=1 时两段 `if` 都跳过，退化成普通的 `F.embedding`。
 
 `ParallelLMHead` 是它的子类，负责把 hidden state 投影成词表 logits。两个细节：
 
@@ -162,12 +162,12 @@ def forward(self, x):
     return logits
 ```
 
-- **prefill 只取最后一个 token**：生成下一个 token 只需要序列最后一个位置的 logits。`cu_seqlens_q[1:] - 1` 定位每条序列在拼接张量里的末位，避免把整段 prompt 都投影到词表维度。一条 1000 token 的 prompt，LMHead 只需投影 1 行，而不是 1000 行。
+- **Prefill 只取最后一个 Token**：生成下一个 Token 只需要序列最后一个位置的 logits。`cu_seqlens_q[1:] - 1` 定位每条序列在拼接张量里的末位，避免把整段 Prompt 都投影到词表维度。一条 1000 Token 的 Prompt，LMHead 只需投影 1 行，而不是 1000 行。
 - **LMHead 用 `gather` 而非 `all_reduce`**：词表按**输出维**切（每卡算不同的 logits 列），要的是拼接而不是求和，所以用 `dist.gather` 收到 rank 0 再 `cat`，其他 rank 返回 `None`。Embedding 查表等价于 one-hot 向量乘权重矩阵，词表是这次乘法的输入维，所以用 `all_reduce`。**切输入维就 reduce，切输出维就 gather**，与前文 Column/Row 的切分规律一致。
 
 ## Attention
 
-每个 token 的 K/V 要存到 KV Cache 里对应的槽位（slot）。slot 编号由上层算好的 `slot_mapping` 给出，这里只按编号写入。nano-vllm 用一个很短的 Triton kernel 完成：
+每个 Token 的 K/V 要存到 KV Cache 里对应的槽位（slot）。slot 编号由上层算好的 `slot_mapping` 给出，这里只按编号写入。nano-vllm 用一个很短的 Triton Kernel 完成。Triton 里一个 program 是一个并行执行的实例，这里每个 program 处理一个 Token：
 
 ```python
 @triton.jit
@@ -185,11 +185,11 @@ def store_kvcache_kernel(key_ptr, key_stride, value_ptr, value_stride,
     tl.store(v_cache_ptr + cache_offsets, value)
 ```
 
-包装函数 `store_kvcache` 从 `key.shape` 取出 `(N, num_heads, head_dim)`，令 `D = num_heads * head_dim`。传进来的 `key` 是 KV 头的张量，所以这里的 `num_heads` 实际是本 rank 的 KV 头数，`D` 就是一个 token 在一层里的 K（或 V）向量长度。`key_stride`/`value_stride` 由外层用 `key.stride(0)` 传入；包装函数还断言 `key.stride(-1) == 1`、`key.stride(1) == head_dim`、`k_cache.stride(1) == D`，确保每个 token 的 D 个元素在内存里连续，kernel 才能一次读写一整段。
+包装函数 `store_kvcache` 从 `key.shape` 取出 `(N, num_heads, head_dim)`，令 `D = num_heads * head_dim`。传进来的 `key` 是 KV 头的张量，所以这里的 `num_heads` 实际是本 rank 的 KV 头数，`D` 就是一个 Token 在一层里的 K（或 V）向量长度。`key_stride`/`value_stride` 由外层用 `key.stride(0)` 传入；包装函数还断言 `key.stride(-1) == 1`、`key.stride(1) == head_dim`、`k_cache.stride(1) == D`，确保每个 Token 的 D 个元素在内存里连续，Kernel 才能一次读写一整段。
 
-**提示**：用 PyTorch 写同样的逻辑，大致是 `k_cache.view(-1, D)[slot_mapping] = key.view(N, D)`。问题出在 `slot == -1` 的位置：CUDA Graph 回放时 decode batch 会补齐到固定大小，补出来的 token 的 slot 是 -1，这些位置不能写。PyTorch 里要先用掩码筛掉它们，筛选结果的长度随数据变化，不适合放进 CUDA Graph。Triton kernel 每个 program 处理一个 token，遇到 -1 直接返回，张量形状始终固定，可以被 Graph 捕获。
+**提示**：用 PyTorch 写同样的逻辑，大致是 `k_cache.view(-1, D)[slot_mapping] = key.view(N, D)`。问题出在 `slot == -1` 的位置：CUDA Graph 回放时 Decode Batch 会补齐到固定大小，补出来的 Token 的 slot 是 -1，这些位置不能写。PyTorch 里要先用掩码筛掉它们，筛选结果的长度随数据变化，不适合放进 CUDA Graph。Triton Kernel 每个 program 处理一个 Token，遇到 -1 直接返回，张量形状始终固定，可以被 Graph 捕获。
 
-> **不是 PyTorch 不能使用 CUDA Graph，而是这种 PyTorch Boolean Mask 写法会产生动态长度的 Tensor，不适合直接进行 CUDA Graph Capture/Replay**
+问题不在 PyTorch 本身，而在布尔掩码这种写法：它产生的张量长度随数据变化，CUDA Graph 录不了。
 
 `Attention.forward` 先调用 `store_kvcache` 写缓存，然后按 `context.is_prefill` 分流
 
@@ -216,8 +216,8 @@ def forward(self, q, k, v):
     return o
 ```
 
-- **prefill 用 `flash_attn_varlen_func`**：一次要算整段 prompt 的注意力，多条序列**变长**地拼在一起，靠 `cu_seqlens_q`/`cu_seqlens_k` 两组累积长度切分；`causal=True` 保证每个位置只看前文。如果本步的部分 K/V 已经在 Cache 里，`ModelRunner` 会传入 `block_tables`，这时 `k, v` 换成整块 `k_cache`/`v_cache`，kernel 按 `block_table` 去物理块里读完整的历史 K/V。有两种情况会触发：命中了前缀缓存，或者 chunked prefill 的后续块（前面的块上一步已经写进 Cache）。两种情况下 Q 都比 K 短，判断条件统一是 `cu_seqlens_k[-1] > cu_seqlens_q[-1]`。
-- **decode 用 `flash_attn_with_kvcache`**：每条序列只新增一个 token（`q.unsqueeze(1)` 补出长度维 1），K/V 全部来自 Cache，`cache_seqlens` 告诉 kernel 每条序列当前多长，`block_table` 告诉它去哪些物理块里读。
+- **Prefill 用 `flash_attn_varlen_func`**：一次要算整段 Prompt 的注意力，多条序列**变长**地拼在一起，靠 `cu_seqlens_q`/`cu_seqlens_k` 两组累积长度切分；`causal=True` 保证每个位置只看前文。如果本步的部分 K/V 已经在 Cache 里，`ModelRunner` 会传入 `block_tables`，这时 `k, v` 换成整块 `k_cache`/`v_cache`，Kernel 按 `block_table` 去物理块里读完整的历史 K/V。有两种情况会触发：命中了前缀缓存，或者 Chunked Prefill 的后续块（前面的块上一步已经写进 Cache）。两种情况下 Q 都比 K 短，判断条件统一是 `cu_seqlens_k[-1] > cu_seqlens_q[-1]`。
+- **Decode 用 `flash_attn_with_kvcache`**：每条序列只新增一个 Token（`q.unsqueeze(1)` 补出长度维 1），K/V 全部来自 Cache，`cache_seqlens` 告诉 Kernel 每条序列当前多长，`block_table` 告诉它去哪些物理块里读。
 - 缩放因子 `scale = head_dim ** -0.5`
 
 **关键点**：「Prefill 算力密集、Decode 访存密集」在代码里体现为两个阶段调用不同的 FlashAttention 接口。KV Cache 的物理块和 slot 由上层准备，这里只需记住 Attention 既负责写 Cache，也负责读 Cache。
@@ -234,8 +234,7 @@ def forward(self, q, k, v):
 > cu_seqlens_k = [0, 6, 9]
 > ```
 >
-> 1. **Prefill 分 Chunk 后，单次 Attention 的 Q 数量变少，可能导致 GPU 并行度下降。**
-> 2. **后续 Chunk 的 Q 是新计算的，但 K/V 并不全是旧的，而是「历史 KV Cache + 当前 Chunk 新计算的 K/V」。**
+> A 的 Q 是 2 个新 Token，K/V 是 4 个缓存的 + 2 个新算的，共 6 个；B 的 Q 和 K/V 都是 3 个。Chunked Prefill 的后续块也是这样：K/V 是「Cache 里的历史 + 这一块新算的」。
 
 ## Qwen3 组装
 
@@ -270,7 +269,7 @@ packed_modules_mapping = {
 }
 ```
 
-**HuggingFace 的 Qwen3 Checkpoint 把 Q/K/V、Gate/Up 分开存储，但 nano-vLLM 为了提高 GPU 计算效率，把它们合并成一个 Linear Layer。**
+HuggingFace 的写法：
 
 ```python
 self.q_proj = nn.Linear(hidden_size, q_size)
@@ -285,11 +284,11 @@ self.qkv_proj = QKVParallelLinear(...)
 ```
 
 - **`tie_word_embeddings`**：Qwen3-0.6B 这类小模型的 Embedding 和 LMHead 共用同一张权重表。`Qwen3ForCausalLM.__init__` 里执行 `self.lm_head.weight.data = self.model.embed_tokens.weight.data`，让两个参数指向同一块存储；之后加载 embed 权重，lm_head 自然也有了，只占一份显存。
-- **`compute_logits` 单独调用 LMHead**：`forward` 只算到 hidden state，logits 由 `compute_logits` 单独计算。这样 CUDA Graph 只需要捕获到 hidden state 为止，LMHead 的「prefill 只取最后 token」逻辑和后面的采样都放在 Graph 之外。
+- **`compute_logits` 单独调用 LMHead**：`forward` 只算到 hidden state，logits 由 `compute_logits` 单独计算。这样 CUDA Graph 只需要捕获到 hidden state 为止，LMHead 的「Prefill 只取最后 Token」逻辑和后面的采样都放在 Graph 之外。
 
-## Sampler：从 logits 到 token
+## Sampler：从 logits 到 Token
 
-rank 0 拿到 logits 后，`Sampler` 按每条序列自己的温度采样出下一个 token。整个类只有一个带 `@torch.compile` 的 `forward`
+rank 0 拿到 logits 后，`Sampler` 按每条序列自己的温度采样出下一个 Token。整个类只有一个带 `@torch.compile` 的 `forward`
 
 ```python
 class Sampler(nn.Module):
@@ -330,3 +329,5 @@ $$
 采样只在 rank 0 执行。`ModelRunner.run` 里只有 rank 0 调用 `prepare_sample` 和 `sampler`，其他 rank 的 `compute_logits` 返回 `None`，`run` 也返回 `None`。
 
 nano-vllm 没有实现 top-k、top-p、重复惩罚等策略，`SamplingParams` 也只有三个字段。
+
+模型这一层只管算。每一步算哪些序列、输入张量怎么拼、KV 块从哪来，在[下一页](03-runner.md)。

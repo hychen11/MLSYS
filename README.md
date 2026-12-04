@@ -27,7 +27,7 @@ MLSYS/
 
 ## 目录
 
-- **LLM 推理**（`content/inference/`）：KV Cache 与性能指标、vLLM、PagedAttention、Continuous Batching、Prefix Cache、Chunked Prefill、图优化、投机解码、KV Cache 管理与 Cache-aware Routing，以及 nano-vllm 源码走读
+- **LLM 推理**（`content/inference/`）：KV Cache 与性能指标、vLLM、PagedAttention、Continuous Batching、Prefix Cache、Chunked Prefill、图优化、投机解码、KV Cache 管理与 Cache-aware Routing、CPU 开销与 Overlap 调度，以及 nano-vllm 源码走读
 - **性能分析**（`content/performance/`）：Roofline 模型与 Nsight Compute
 - **CUDA 算子**（`content/cuda/`）：Reduce 从 V0 到 V7 的优化、Shared Memory Bank Conflict
 - **量化**（`content/quantization/`）：数值格式、量化基础、AWQ 与 SmoothQuant
@@ -36,7 +36,7 @@ MLSYS/
 
 ```bash
 make install   # 创建 .venv 并安装依赖
-make serve     # 打开 http://127.0.0.1:8000
+make serve     # 打开 http://127.0.0.1:8000/MLSYS/
 make build     # 严格模式构建到 web/site/
 ```
 
@@ -44,7 +44,4 @@ make build     # 严格模式构建到 web/site/
 
 ## 写作约定
 
-- 每个主题一个 Markdown 文件，放在 `content/` 对应目录下，并在 `web/mkdocs.yml` 的 `nav` 中登记。
-- 公式用 `$...$`（行内）和 `$$...$$`（块级）；流程图用 ```` ```mermaid ```` 代码块。
-- 提示框用 `!!! note` / `!!! tip` / `!!! warning`。
-- 图片放在 `content/assets/`，用相对路径引用。
+写作规则、全书共用的数字、格式和检查流程见 [`AGENTS.md`](AGENTS.md)。

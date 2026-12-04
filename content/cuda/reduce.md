@@ -280,7 +280,7 @@ __global__ void reduce_v6(float* input, float* output, int n) {
 }
 ```
 
-带宽利用率约 **72%**，相比 V5 再提升约 1.17 倍。
+带宽利用率约 **72%**（~1468 GB/s），相比 V5 再提升约 1.17 倍。
 
 ## V7：向量化加载 + Grid Stride Loop
 

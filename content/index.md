@@ -23,7 +23,7 @@ LLM 推理系统、GPU 性能分析、CUDA 算子和模型量化的学习笔记�
 
     ---
 
-    从 KV Cache 和性能指标出发，依次讲 vLLM 的 PagedAttention、Continuous Batching、Prefix Cache、Chunked Prefill、图优化、投机解码和集群层面的 Cache-aware Routing，最后走读 nano-vllm 的精简实现。
+    从 KV Cache 和性能指标出发，依次讲 vLLM 的 PagedAttention、Continuous Batching、Prefix Cache、Chunked Prefill、图优化、投机解码、集群层面的 Cache-aware Routing 和 CPU 侧的多进程与 Overlap 调度，最后走读 nano-vllm 的精简实现。
 
     [:octicons-arrow-right-24: 开始阅读](inference/index.md)
 
@@ -57,8 +57,8 @@ LLM 推理系统、GPU 性能分析、CUDA 算子和模型量化的学习笔记�
 
 1. [Roofline 与 Nsight](performance/roofline.md)：先建立「Compute-bound / Memory-bound」的判断框架，后面所有优化都会回到这里。
 2. [推理基础与性能指标](inference/01-basics.md)：Prefill / Decode 的区别、KV Cache 显存估算、TTFT / TPOT / Goodput。
-3. LLM 推理第 2–9 章：按章节顺序阅读，各章之间有前后依赖。
-4. [nano-vllm 源码走读](inference/nano-vllm/01-engine.md)：用约一千行代码把前面的概念串起来。
+3. LLM 推理第 2–10 章：按章节顺序阅读，每章结尾留下的问题就是下一章的开头。
+4. [nano-vllm 源码走读](inference/nano-vllm/01-engine.md)：用约 1200 行 Python 把前面的概念串起来。
 5. [量化](quantization/basics.md) 与 [CUDA 算子](cuda/reduce.md) 可以独立阅读。
 
 !!! note "关于版本"
