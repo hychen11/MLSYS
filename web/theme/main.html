@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+
+{#- 章节页头：标题上方一行小字，写所属部分和章号（文件名的两位数字前缀） -#}
+{% block content %}
+  {% if page and page.parent and page.file.name != "index" %}
+    {% set num = page.file.name[:2] %}
+    <p class="mls-kicker">
+      {{ page.parent.title }}{% if num.isdigit() %} · 第 {{ num | int }} 章{% endif %}
+    </p>
+  {% endif %}
+  {{ super() }}
+{% endblock %}

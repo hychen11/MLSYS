@@ -16,16 +16,21 @@ make clean     # 删除 web/site/
 ## 仓库结构
 
 - `content/`：笔记正文，只放 Markdown 和图片（`content/assets/`）。是 `mkdocs.yml` 的 `docs_dir`。
-- `web/`：站点配置 `mkdocs.yml`、主题覆盖 `theme/`（`stylesheets/extra.css`、`javascripts/mathjax.js`）、依赖 `requirements.txt`。`web/site/` 是构建产物，已 gitignore，不要提交、不要手改。
+- `web/`：站点配置 `mkdocs.yml`、主题覆盖 `theme/`、依赖 `requirements.txt`。`web/site/` 是构建产物，已 gitignore，不要提交、不要手改。
+  - `theme/stylesheets/extra.css`：全站样式。颜色只用文件开头的 `--mls-*` 变量（浅色、深色各一套），不要在规则里写死颜色值。
+  - `theme/main.html`：章节页头，标题上方的「LLM 推理 · 第 N 章」取自所属分组名和文件名的两位数字前缀。没有数字前缀的页面只显示分组名。
+  - `theme/javascripts/katex.js`：公式用 KaTeX 渲染（版本在 `mkdocs.yml` 的 `extra_javascript` 里固定）。KaTeX 不支持的 LaTeX 命令会显示成红字，改完公式要看一眼页面。
+  - 侧栏的章号（01、02……）是 CSS 计数器按 nav 顺序生成的，不写进标题。
 - 写笔记只动 `content/`；改外观只动 `web/`。一次修改尽量不要同时跨两边。
 
-## 章节清单：三处要同步
+## 章节清单：四处要同步
 
-同一份章节列表手工维护在三个地方，增删、改名、调整顺序时**在同一个 commit 里一起改**：
+同一份章节列表手工维护在四个地方，增删、改名、调整顺序时**在同一个 commit 里一起改**：
 
 1. `web/mkdocs.yml` 的 `nav`：侧边栏顺序和标题。
 2. 分区首页的表格，如 `content/inference/index.md`：章节、「解决的问题」、关键词。
 3. `README.md` 的「目录」一段。
+4. 首页 `content/index.md` 的章节卡片（编号、标题、一句话）。卡片是 HTML，链接写成构建后的路径（`inference/01-basics/`），`make build` 不会检查它们，改完要点一遍。
 
 文件名的数字前缀就是章节号（`04-continuous-batching.md` 是第 4 章）。调整顺序意味着重命名文件，并修改所有 `第 N 章` 和指向它的相对链接，改完用 `make build` 确认没有坏链接。
 
@@ -102,7 +107,7 @@ make clean     # 删除 web/site/
 
 1. `make build` 通过（strict，无警告）。
 2. 改了数字：`grep -rn` 全书确认没有留下旧值，并核对「全书共用的数字」表。
-3. 增删、改名章节：三处章节清单已同步。
+3. 增删、改名章节：四处章节清单已同步。
 4. 改了样式或主题：`make serve` 后在浅色、深色两种模式和窄屏下各看一眼。
 5. 新内容逐条对照上面的「写作规则」：每个术语有定义、每个数字有来源、没有修辞句。
 

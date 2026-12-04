@@ -4,62 +4,58 @@ hide:
   - toc
 ---
 
+<!-- 章节卡片和 web/mkdocs.yml 的 nav、各分区 index.md、README 的目录是同一份清单，增删章节时一起改 -->
+
 <div class="mls-hero" markdown>
+
+<p class="mls-kicker">学习笔记</p>
 
 # MLSys 笔记
 
-LLM 推理系统、GPU 性能分析、CUDA 算子和模型量化的学习笔记。以「原理 → 源码 → 工程取舍」为主线，把每个优化放回它要解决的瓶颈里理解。
+LLM 推理系统、GPU 性能分析、CUDA 算子和模型量化。每个优化都从它要解决的那个数字讲起。
 
-[开始阅读 LLM 推理](inference/index.md){ .md-button .md-button--primary }
+[从第 1 章开始](inference/01-basics.md){ .md-button .md-button--primary }
 [先看 Roofline](performance/roofline.md){ .md-button }
 
 </div>
 
-## 内容地图
+## LLM 推理
 
-<div class="grid cards" markdown>
+<p class="mls-blurb">从一次推理慢在哪出发，每章解决上一章留下的问题。</p>
 
--   :material-rocket-launch-outline:{ .lg } **LLM 推理**
-
-    ---
-
-    从 KV Cache 和性能指标出发，依次讲 vLLM 的 PagedAttention、Continuous Batching、Prefix Cache、Chunked Prefill、图优化、投机解码、集群层面的 Cache-aware Routing 和 CPU 侧的多进程与 Overlap 调度，最后走读 nano-vllm 的精简实现。
-
-    [:octicons-arrow-right-24: 开始阅读](inference/index.md)
-
--   :material-chart-bell-curve-cumulative:{ .lg } **性能分析**
-
-    ---
-
-    Roofline 模型、算术强度估算，以及用 Nsight Compute 判断 Kernel 瓶颈的方法。
-
-    [:octicons-arrow-right-24: Roofline 与 Nsight](performance/roofline.md)
-
--   :material-expansion-card-variant:{ .lg } **CUDA 算子**
-
-    ---
-
-    以 Sum Reduce 为例，从朴素实现一步步优化到 Warp Shuffle + 向量化加载；另附 Shared Memory Bank Conflict 专题。
-
-    [:octicons-arrow-right-24: Reduce 优化](cuda/reduce.md)
-
--   :material-scale-balance:{ .lg } **量化**
-
-    ---
-
-    整数与浮点格式、量化的基本映射与粒度、W4A16 与 W8A8 各自加速了什么，以及 AWQ / SmoothQuant 的核心思想。
-
-    [:octicons-arrow-right-24: 量化基础](quantization/basics.md)
-
+<div class="mls-cards">
+<a class="mls-card" href="inference/01-basics/"><span class="mls-card__n">01</span><span class="mls-card__title">推理基础与性能指标</span><span class="mls-card__hook">推理慢在哪、怎么衡量</span></a>
+<a class="mls-card" href="inference/02-vllm/"><span class="mls-card__n">02</span><span class="mls-card__title">vLLM 使用与核心能力</span><span class="mls-card__hook">先把 vLLM 跑起来</span></a>
+<a class="mls-card" href="inference/03-paged-attention/"><span class="mls-card__n">03</span><span class="mls-card__title">PagedAttention</span><span class="mls-card__hook">KV Cache 的显存碎片</span></a>
+<a class="mls-card" href="inference/04-continuous-batching/"><span class="mls-card__n">04</span><span class="mls-card__title">Continuous Batching</span><span class="mls-card__hook">多一个请求为什么几乎不变慢</span></a>
+<a class="mls-card" href="inference/05-prefix-cache/"><span class="mls-card__n">05</span><span class="mls-card__title">Prefix Cache 与 RadixAttention</span><span class="mls-card__hook">同样的前缀只算一次</span></a>
+<a class="mls-card" href="inference/06-chunked-prefill/"><span class="mls-card__n">06</span><span class="mls-card__title">Chunked Prefill 与 Token Budget</span><span class="mls-card__hook">长 Prefill 拖慢 Decode</span></a>
+<a class="mls-card" href="inference/07-graph-optimization/"><span class="mls-card__n">07</span><span class="mls-card__title">Attention 后端与图优化</span><span class="mls-card__hook">GPU 在等 CPU 发 Kernel</span></a>
+<a class="mls-card" href="inference/08-speculative-decoding/"><span class="mls-card__n">08</span><span class="mls-card__title">投机解码</span><span class="mls-card__hook">一步只出一个 Token</span></a>
+<a class="mls-card" href="inference/09-cache-aware-routing/"><span class="mls-card__n">09</span><span class="mls-card__title">KV Cache 管理与 Cache-aware Routing</span><span class="mls-card__hook">多个实例之间的缓存命中</span></a>
+<a class="mls-card" href="inference/10-cpu-overhead/"><span class="mls-card__n">10</span><span class="mls-card__title">CPU 开销：多进程与 Overlap 调度</span><span class="mls-card__hook">GPU 在等 Python</span></a>
 </div>
 
-## 推荐阅读顺序
+## nano-vllm 源码走读
 
-1. [Roofline 与 Nsight](performance/roofline.md)：先建立「Compute-bound / Memory-bound」的判断框架，后面所有优化都会回到这里。
-2. [推理基础与性能指标](inference/01-basics.md)：Prefill / Decode 的区别、KV Cache 显存估算、TTFT / TPOT / Goodput。
-3. LLM 推理第 2–10 章：按章节顺序阅读，每章结尾留下的问题就是下一章的开头。
-4. [nano-vllm 源码走读](inference/nano-vllm/01-engine.md)：用约 1200 行 Python 把前面的概念串起来。
-5. [量化](quantization/basics.md) 与 [CUDA 算子](cuda/reduce.md) 可以独立阅读。
+<p class="mls-blurb">用约 1200 行 Python 把上面的机制落到代码。</p>
+
+<div class="mls-cards">
+<a class="mls-card" href="inference/nano-vllm/01-engine/"><span class="mls-card__n">01</span><span class="mls-card__title">接口与引擎主循环</span><span class="mls-card__hook">LLMEngine 和 step() 循环</span></a>
+<a class="mls-card" href="inference/nano-vllm/02-model/"><span class="mls-card__n">02</span><span class="mls-card__title">模型与核心算子</span><span class="mls-card__hook">Qwen3、张量并行、Attention、采样</span></a>
+<a class="mls-card" href="inference/nano-vllm/03-runner/"><span class="mls-card__n">03</span><span class="mls-card__title">调度与 ModelRunner</span><span class="mls-card__hook">张量准备、KV 分配、CUDA Graph</span></a>
+</div>
+
+## 性能分析、CUDA 与量化
+
+<p class="mls-blurb">可以独立阅读。</p>
+
+<div class="mls-cards">
+<a class="mls-card" href="performance/roofline/"><span class="mls-card__n">01</span><span class="mls-card__title">Roofline 与 Nsight</span><span class="mls-card__hook">Compute-bound 还是 Memory-bound</span></a>
+<a class="mls-card" href="cuda/reduce/"><span class="mls-card__n">02</span><span class="mls-card__title">Reduce 优化 V0→V7</span><span class="mls-card__hook">从 15% 到 85% 的带宽利用率</span></a>
+<a class="mls-card" href="cuda/shared-memory-bank/"><span class="mls-card__n">03</span><span class="mls-card__title">Shared Memory Bank Conflict</span><span class="mls-card__hook">32 个 Bank 怎么并行</span></a>
+<a class="mls-card" href="quantization/basics/"><span class="mls-card__n">04</span><span class="mls-card__title">数值格式与量化基础</span><span class="mls-card__hook">W4A16、W8A8、AWQ、SmoothQuant</span></a>
+</div>
 
 !!! note "关于版本"
     vLLM、SGLang 等框架迭代很快。文中涉及的默认值、内部类名和代码路径以写作时阅读的版本为准，伪代码只还原主干逻辑，并非逐字源码。部署和调参请以所用版本的官方文档为准。
