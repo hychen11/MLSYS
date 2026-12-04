@@ -10,8 +10,8 @@
 | [4. Continuous Batching](04-continuous-batching.md) | GPU 空转、排队 | 步长下限与拐点、迭代级调度、waiting / running |
 | [5. Prefix Cache 与 RadixAttention](05-prefix-cache.md) | 重复前缀的重复计算 | 块哈希、LRU 淘汰、Radix Tree、FCFS / LPM |
 | [6. Chunked Prefill 与 Token Budget](06-chunked-prefill.md) | 长 Prefill 拖慢 Decode | Token 预算、预算与步长、`num_computed_tokens` |
-| [7. Attention 后端与图优化](07-graph-optimization.md) | CPU Kernel 启动开销 | CUDA Graph、Piecewise Graph、`torch.compile` |
-| [8. 投机解码](08-speculative-decoding.md) | Decode 每步只出一个 Token | 草稿模型、拒绝采样、接受率 |
+| [7. Attention 后端与图优化](07-graph-optimization.md) | CPU Kernel 启动开销 | 三个计时器、CUDA Graph、Piecewise Graph、接缝、`torch.compile` |
+| [8. 投机解码](08-speculative-decoding.md) | Decode 每步只出一个 Token | 草稿模型、拒绝采样、接受率、DFlash / DSpark |
 | [9. KV Cache 管理与 Cache-aware Routing](09-cache-aware-routing.md) | 多 Worker 间的缓存局部性 | KV 精度、命中率、HiCache、链式哈希、负载感知路由 |
 | [10. CPU 开销：多进程与 Overlap 调度](10-cpu-overhead.md) | GPU 等 Python | GIL、三进程 + ZMQ、TTFT 拆解、Overlap 调度 |
 | [nano-vllm 源码走读](nano-vllm/01-engine.md) | 把以上概念落到代码 | LLMEngine、Qwen3、ModelRunner |
