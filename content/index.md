@@ -48,12 +48,13 @@ LLM 推理系统、多模态模型、GPU 性能分析、CUDA 算子和模型量�
 
 ## 多模态：Qwen3-Omni
 
-<p class="mls-blurb">图片、音频怎么变成 Token，语音怎么从 Token 生成出来。</p>
+<p class="mls-blurb">图片、音频怎么变成 Token，语音怎么从 Token 生成出来，多个模型怎么拆成 Stage 一起服务。</p>
 
 <div class="mls-cards">
 <a class="mls-card" href="omni/01-image-input/"><span class="mls-card__n">01</span><span class="mls-card__title">图像输入</span><span class="mls-card__hook">3136 个 Patch 怎么变成 784 个 Token</span></a>
 <a class="mls-card" href="omni/02-audio-input/"><span class="mls-card__n">02</span><span class="mls-card__title">音频输入与占位 Token</span><span class="mls-card__hook">每 100 帧 13 个 Token</span></a>
 <a class="mls-card" href="omni/03-speech-output/"><span class="mls-card__n">03</span><span class="mls-card__title">语音输出：Talker 与 MTP</span><span class="mls-card__hook">一帧 16 个编号由谁生成</span></a>
+<a class="mls-card" href="omni/04-serving-stages/"><span class="mls-card__n">04</span><span class="mls-card__title">服务化：Stage 与调度</span><span class="mls-card__hook">7 个 Stage、三类调度器、Talker 独占一张卡</span></a>
 </div>
 
 ## 性能分析、CUDA 与量化

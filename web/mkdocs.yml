@@ -122,6 +122,7 @@ nav:
       - 图像输入：Patch 合并与 784×2048: omni/01-image-input.md
       - 音频输入与占位 Token: omni/02-audio-input.md
       - 语音输出：Talker 与 MTP: omni/03-speech-output.md
+      - 服务化：Stage、进程与调度: omni/04-serving-stages.md
   - 性能分析:
       - Roofline 与 Nsight: performance/roofline.md
   - CUDA 算子:
