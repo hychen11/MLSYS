@@ -34,7 +34,7 @@ Loop 就是[推理部分第 1 章](../inference/01-basics.md#prefilldecode-与-k
 
 ![七个虚线框的进程：preprocessing、image_encoder、audio_encoder、thinker、decode、talker_ar、code2wav，各自标出所在设备](../assets/omni-seven-stages.png)
 
-图：SGLang-Omni 运行 Qwen3-Omni 语音模式时的 7 个 Stage，每个虚线框是一个进程。白框是 One Pass，蓝框是 Loop，灰框不跑模型。`preprocessing`（CPU）把请求拆成文本 Token、图片 Patch 和音频帧，分别交给两个编码器和 `thinker`；`thinker` 每出一个 Token，就把 Token ID 交给 `decode`（即 Detokenizer，输出文字），把这个 Token 的向量交给 `talker_ar`；`talker_ar` 把 Codec 编号交给 `code2wav`，后者输出声音。看图下三条要点：7 个 Stage = 6 个模型 − 1（Talker 和 MTP 共用一个 Stage）+ 2 个不跑模型的 Stage；7 个进程里 2 个在 CPU 上，4 个共用 GPU 0，`talker_ar` 单独用 GPU 1（原因见[本章最后一节](#gpu-放置talker_ar-独占一张卡)）。图底注释还说明：Talker 也要读 Prompt；SGLang-Omni 的设计文档里还有第 8 个 Stage `mm_aggregate`，它做的汇合现在由 `thinker` 和 `talker_ar` 自己完成。
+图：SGLang-Omni 运行 Qwen3-Omni 语音模式时的 7 个 Stage，每个虚线框是一个进程。白框是 One Pass，蓝框是 Loop，灰框不跑模型。`preprocessing`（CPU）把请求拆成文本 Token、图片 Patch 和音频帧，分别交给两个编码器和 `thinker`；`thinker` 每出一个 Token，就把 Token ID 交给 `decode`（即 Detokenizer，输出文字），把这个 Token 的向量交给 `talker_ar`；`talker_ar` 把 Codec 编号交给 `code2wav`，后者输出声音。看图下三条要点：7 个 Stage = 6 个模型 − 1（Talker 和 MTP 共用一个 Stage）+ 2 个不跑模型的 Stage；7 个进程里 2 个在 CPU 上，4 个共用 GPU 0，`talker_ar` 单独用 GPU 1（原因见[本章最后一节](#gpu-放置talker_ar-要不要独占一张卡)）。图底注释还说明：Talker 也要读 Prompt；SGLang-Omni 的设计文档里还有第 8 个 Stage `mm_aggregate`，它做的汇合现在由 `thinker` 和 `talker_ar` 自己完成。
 
 | Stage | 调用方式 | 输入 | 做什么 | 输出 |
 | --- | --- | --- | --- | --- |
@@ -213,11 +213,52 @@ Talker 边读 Thinker 的输出边生成语音。所以每次 Decode 前先检�
 流式 Stage 要攒片段，原因各不相同，所以每个 Stage 各写一个调度器：
 
 - **`decode`（`StreamingDetokenizeScheduler`）**：一个汉字可能被切成好几个 Token，只收到一部分时拼不出完整的字，要等后面的 Token 到齐再输出。
-- **`code2wav`（`Code2WavScheduler`）**：要攒够若干帧才能合成一段波形（8 号边：每 10 帧一次）。
+- **`code2wav`（`Code2WavScheduler`）**：要攒够若干帧才能合成一段波形（8 号边：每 10 帧一次），下一小节展开。
 
-这两个调度器的内部实现这里不展开。
+`decode` 调度器的内部实现这里不展开。
 
-## GPU 放置：talker_ar 独占一张卡
+### code2wav：每 10 帧一块，带 25 帧左上下文
+
+Code2Wav 是 One Pass 模型（[第 3 章](03-speech-output.md#三个模型的分工)），如果等 `talker_ar` 生成完整段回答的全部帧再调用一次，用户要等整段语音生成完才听到第一个声音：一段 10 秒的回答是 10 ÷ 0.08 = 125 帧，Talker 按实时速度（每帧不超过 80 ms）生成也要约 10 s。所以 `code2wav` 是流式的：每攒够 N 帧新帧就调用一次，输出这 N 帧对应的波形。衡量这条音频流的指标有两个：
+
+1. **首个声音多快出来（Time to First Audio）**：`code2wav` 第一次调用要等 Talker 先生成 N 帧。
+2. **中途有没有断（Gap）**：每块 N 帧的语音能播 N × 80 ms，下一块必须在这段时间内送到，否则播放出现空白。
+
+**每块的大小 N 是这两者和 GPU 开销之间的取舍。** N 小，首个声音来得早，但 `code2wav` 调用得更频繁，每次调用的固定开销（发消息、Kernel 启动、播放端调度）更多，而且下面会看到，每帧被重复解码的次数也更多。N 大则相反。SGLang-Omni 取 N = 10，即 10 × 80 ms = 800 ms 语音一块（8 号边）。
+
+**左上下文。** 每块不是只把 N 帧新帧送进 Code2Wav，还要带上它之前的若干帧。Code2Wav 里有卷积层，一帧的输出波形依赖它之前的帧；新块的开头如果看不到前面的帧，和上一块的波形接不上。带进来的旧帧只作为输入，它们对应的输出丢弃，只保留新帧的波形。旧帧最多带 25 帧（配置里的 `left_context_size = 25`，25 × 80 ms = 2 s）：卷积只能看到有限远的过去，更早的帧对当前波形几乎没有影响，多带只是多算。
+
+| 窗口 | 左上下文（旧帧） | 新帧 | 这次解码的帧数 |
+| --- | --- | --- | --- |
+| 1 | 0（前面没有帧） | 10 | 10 |
+| 2 | 10 | 10 | 20 |
+| 3 | 20 | 10 | 30 |
+| 4 | 25（上限） | 10 | 35 |
+| 5 及以后 | 25 | 10 | 35 |
+
+![6 个窗口沿帧轴排开，每行左边斜线段是左上下文，右边蓝段是新的 10 帧](../assets/omni-code2wav-windows-light.svg#only-light)
+![6 个窗口沿帧轴排开，每行左边斜线段是左上下文，右边蓝段是新的 10 帧](../assets/omni-code2wav-windows-dark.svg#only-dark)
+
+图：横轴是帧号（下方第二行换算成时间，一帧 80 ms），每一行是一次 `code2wav` 调用。蓝段是这次新发出的 10 帧，斜线段是一起送进去的左上下文。窗口 1–3 的上下文是前面全部的帧（0、10、20 帧）；从窗口 4 起上下文封顶在 25 帧，左端开始右移，每次解码 25 + 10 = 35 帧。由本节的规则画出，脚本见 `content/assets/src/omni_figures.py`。
+
+稳定之后，每次调用解码 25 + N 帧、产出 N 帧，**平均每帧被解码 (25 + N) ÷ N 次**。N = 10 时是 (25 + 10) ÷ 10 = 3.5 次：每帧作为新帧解码 1 次，之后作为左上下文出现在后面 25 ÷ 10 = 2.5 个窗口里。不流式（整段一次解码）时每帧只解码 1 次。
+
+| 每块新帧数 N | 攒够一块的语音时长 | 每帧解码次数 (25 + N) ÷ N |
+| --- | --- | --- |
+| 1 | 80 ms | 26 |
+| 5 | 400 ms | 6 |
+| 10 | 800 ms | 3.5 |
+| 20 | 1600 ms | 2.25 |
+| 不流式 | 整段 | 1 |
+
+![柱状图：N = 1、2、5、10、20、40 和不流式时，每帧平均被解码的次数](../assets/omni-code2wav-decode-count-light.svg#only-light)
+![柱状图：N = 1、2、5、10、20、40 和不流式时，每帧平均被解码的次数](../assets/omni-code2wav-decode-count-dark.svg#only-dark)
+
+图：纵轴是每帧平均被解码的次数 (25 + N) ÷ N，越低 GPU 的活越少；横轴下第二行是攒够一块要等的语音时长 N × 80 ms。N 从 10 降到 1，首块的等待从 800 ms 降到 80 ms，Code2Wav 的计算量变成 26 ÷ 3.5 ≈ 7.4 倍。蓝柱是 SGLang-Omni 的取值。
+
+本节的 N = 10、`left_context_size = 25` 和「两个指标」来自作者的 SGLang-Omni 笔记，没有核对源码；Code2Wav 单次调用的实测耗时材料里没有，所以这里不判断 N = 10 时会不会出现 Gap。
+
+## GPU 放置：talker_ar 要不要独占一张卡
 
 语音模式默认的放置（见上面 7 个 Stage 的图）：
 
@@ -227,17 +268,73 @@ Talker 边读 Thinker 的输出边生成语音。所以每次 Decode 前先检�
 | GPU 0 | `image_encoder`、`audio_encoder`、`thinker`、`code2wav` |
 | GPU 1 | `talker_ar` |
 
-`talker_ar` 对延迟最敏感：它每帧的预算是 80 ms（Talker 1 步 + MTP 15 步，[第 3 章](03-speech-output.md#每秒要跑多少步)），超了播放就会断。如果它和 `thinker` 共用 GPU 0，`thinker` 的一次长 Prefill 会占住 GPU，`talker_ar` 的下一步要等它跑完。单独占一张卡，每一步的耗时只取决于自己的 Batch。这里没有给出 Thinker Prefill 的实测耗时，所以不估算抢占 GPU 0 时具体会延迟多少。
+`talker_ar` 对延迟最敏感：它每帧的预算是 80 ms（Talker 1 步 + MTP 15 步，[第 3 章](03-speech-output.md#每秒要跑多少步)），超了播放就会断。让它独占一张卡有两个好处：GPU 0 的显存留给 `thinker`，`talker_ar` 的每一步也不被 `thinker` 打扰。下面先算显存，再看不独占时的代价。
+
+### 显存账
+
+各 Stage 的模型都按 BF16 存，每个参数 2 Bytes。`thinker` 不生成 Codec 编号，它输出文字和每个 Token 的向量；每帧的 16 个编号全部由 `talker_ar` 生成（Talker 出第 1 个，MTP 出其余 15 个，见[第 3 章](03-speech-output.md#一帧--16-个编号)），`code2wav` 把编号变成波形。
+
+| 模型 | 参数量 | BF16 权重 | 默认放在 |
+| --- | --- | --- | --- |
+| Thinker | 30.5B | 30.5B × 2 B = 61.0 GB | GPU 0 |
+| 两个编码器（图像、音频） | 0.65B + 0.54B = 1.19B | 1.19B × 2 B ≈ 2.4 GB | GPU 0 |
+| Code2Wav | 0.22B | 0.22B × 2 B = 0.44 GB | GPU 0 |
+| Talker + MTP（Code Predictor） | 3.3B | 3.3B × 2 B = 6.6 GB | GPU 1 |
+
+- GPU 0：61.0 + 2.38 + 0.44 ≈ 63.8 GB。
+- GPU 1：6.6 GB。
+
+参数量出自作者材料，材料没有注明 0.65B 和 0.54B 分别是哪个编码器。这里只算权重，不含 KV Cache 和激活。
+
+### speech-colocated：只用一张卡
+
+speech-colocated 是语音模式的单卡布局：所有用 GPU 的 Stage 都放在 GPU 0 上。和默认布局相比只有一处变化，**`talker_ar` 从 GPU 1 挪到 GPU 0**，其余 Stage 的位置不变。GPU 0 的权重变成 63.8 + 6.6 = 70.4 GB。
+
+![堆叠条形图：默认布局 GPU 0 为 63.8 GB、GPU 1 为 6.6 GB；colocated 布局 GPU 0 为 70.4 GB、GPU 1 空闲](../assets/omni-gpu-memory-light.svg#only-light)
+![堆叠条形图：默认布局 GPU 0 为 63.8 GB、GPU 1 为 6.6 GB；colocated 布局 GPU 0 为 70.4 GB、GPU 1 空闲](../assets/omni-gpu-memory-dark.svg#only-dark)
+
+图：每根条是一张卡上的 BF16 权重，按模型分段：橙色 Thinker，青色两个编码器，黄色 Code2Wav（0.44 GB，很窄），蓝色 Talker + MTP。上面两根是默认布局，下面两根是 speech-colocated。虚线是 80 GiB ≈ 86 GB 的卡容量，按全书默认的 H100 80 GB 画，作者材料没有写卡型。照这个容量，GPU 0 留给 KV Cache 和激活的空间从约 86 − 63.8 ≈ 22 GB 降到约 86 − 70.4 ≈ 16 GB。
+
+### 同一张卡不等于同一个进程
+
+colocated 只是让 `talker_ar` 和 `thinker` 共用一张 GPU，**每个 Stage 仍然是独立的进程**（[一个 Stage 一个进程](#stage-与进程)的布局不变）。所以 7 号边（`thinker` → `talker_ar`）和 8 号边（`talker_ar` → `code2wav`）仍然走 CUDA IPC，只是不再跨卡。CUDA IPC 是 CUDA 提供的跨进程共享显存的机制：一个进程把一块显存的句柄交给另一个进程，后者直接读这块显存，数据不经过 CPU。两个 Stage 在同一个进程里时才能直接传 Python 对象引用；colocated 不改变这一点。边的传输方式出自作者材料，没有核对源码。
+
+### 显存够，为什么还不能同时跑
+
+speech-colocated 放弃了独占卡的两个好处，换来少用一张卡。显存上 70.4 GB 放得下，代价在算力上：**显存够只保证两个模型都能放在卡上，不保证它们能同时计算。**
+
+GPU 有两种资源。显存放权重和 KV Cache，两个模型的权重可以同时摆在 GPU 0 上。计算由 SM（Streaming Multiprocessor，GPU 上执行 Kernel 的计算单元，H100 SXM 有 132 个）完成，一个 Kernel 启动后被分到这些 SM 上执行。`thinker` 和 `talker_ar` 抢的是 SM：
+
+1. **不同进程默认分时使用 GPU。** 在没有开启 MPS（Multi-Process Service，NVIDIA 让多个进程的 Kernel 同时在一张卡上运行的服务）的默认情况下，GPU 在进程之间轮流切换，同一时刻只执行其中一个进程的 Kernel。
+2. **即使允许并发，也挤不进去。** `thinker` 的一个大 Kernel 能占满几乎所有 SM，`talker_ar` 的 Kernel 要排在后面，等 SM 空出来。
+
+两边的工作量差得很多。Talker 每一步只激活约 0.3B 参数（Talker 是 MoE，数字出自作者材料），再加一个很小的 MTP；Thinker 是 30B 的 MoE（Qwen3-Omni-30B-A3B，每个 Token 激活约 3B），Batch 更大，有时还要对很长的多模态输入做 Prefill（例如[第 2 章](02-audio-input.md#图片的-prefill-成本由-max_pixels-控制)里一张 1792×1792 的图就是 3136 个 Token）。而且两者都不空闲：作者材料给出 `talker_ar` 独占一张卡时 GPU 有 86% 的时间在忙，`thinker` 也一直有活，两者对同一张卡的需求加起来远超 100%。**一个很小的活排在一个很大的活后面，等待的时间远长于计算的时间。**
+
+![两组时间线：上面 talker 和 thinker 同卡，talker 每一步前都要等 GPU 0 上的 Stage，2.7 s 跑完；下面 talker 独占 GPU 1，一步接一步，1.4 s 跑完](../assets/omni-talker-colocation-light.svg#only-light)
+![两组时间线：上面 talker 和 thinker 同卡，talker 每一步前都要等 GPU 0 上的 Stage，2.7 s 跑完；下面 talker 独占 GPU 1，一步接一步，1.4 s 跑完](../assets/omni-talker-colocation-dark.svg#only-dark)
+
+图：时间从左到右。上组是 speech-colocated：GPU 0 上橙色（`thinker` 等 Stage 在跑）和蓝色（`talker_ar` 在跑）交替，`talker_ar` 那一行的斜线段是它排队等 GPU 的时间，同一段 Talker 工作 2.7 s 才完成。下组是默认布局：GPU 0 被 `thinker` 等 Stage 占满，`talker_ar` 在 GPU 1 上一步接一步地跑，1.4 s 完成。两个总时长来自作者材料；块的个数和长度是示意，忙闲比例按 86% 画。
+
+| 布局 | 这段 Talker 工作的完成时间 | 差别 |
+| --- | --- | --- |
+| speech-colocated（和 `thinker` 同卡） | 2.7 s | 多出的时间主要是等 `thinker` 的 Kernel |
+| 默认（独占 GPU 1） | 1.4 s | (2.7 − 1.4) ÷ 2.7 ≈ 48%，早约一半 |
+
+作者材料原图标的是「早 46%」，按取整后的 2.7 s 和 1.4 s 算是 48%，差别应来自未取整的原始时间。材料没有写这段 Talker 工作是多长的语音、在什么硬件和负载下测得，所以不能直接和每帧 80 ms 的预算比较。
 
 ## 小结
 
 - 一个模型的调用方式（One Pass、Loop、流式）决定它在两次调用之间要保存什么，进而决定用哪类调度器。
 - SGLang-Omni 把 Qwen3-Omni 语音模式切成 7 个 Stage，每个 Loop 一个 Stage，MTP 和 Talker 同在 `talker_ar`；Stage 之间只通过 inbox / outbox 传递数据，所以同一个请求可以同时在多个 Stage 里，首包不用等 Thinker 写完。
 - Stage 和进程是两回事：默认一个 Stage 一个进程，避开 GIL；纯文本模式合进一个进程；张量并行时一个 Stage 跨多个进程。
+- `code2wav` 每 10 帧（800 ms）调用一次，带最多 25 帧左上下文，每帧平均解码 3.5 次。
+- 默认布局 GPU 0 放 63.8 GB 权重、GPU 1 只放 6.6 GB 的 `talker_ar`。挪到同一张卡显存放得下（70.4 GB），但 `talker_ar` 要排队等 `thinker` 的 Kernel，同一段工作从 1.4 s 变成 2.7 s。
 
-本章没有讲 Stage 之间的消息具体怎么传（序列化还是共享内存、跨 GPU 时 7 号边每个 Token 4 KiB 的向量怎么从 GPU 0 送到 GPU 1）。
+这一章的流水线都从一个完整的请求开始：用户说完话，`preprocessing` 才拿到整段音频（2 号边每请求只传一次）。「说完」由谁判断、判断错了会怎样，以及模型能不能边说边听，见[第 5 章](05-full-duplex.md)。
 
 ## 参考资料
 
 - 作者阅读 SGLang-Omni 时的笔记与配图：Stage / runtime / scheduler 线程结构、7 个 Stage 与 GPU 放置、调度器类名、`SimpleScheduler` 的 Batch 上限 32。版本未记录，未逐行核对源码。
+- 作者的 SGLang-Omni 笔记（第二版）：各模型参数量、speech-colocated 布局、7 号和 8 号边走 CUDA IPC、Talker 同卡 2.7 s / 独占 1.4 s 与 86% 忙碌比例、`code2wav` 的 10 帧一块与 `left_context_size = 25`。未核对源码，测量条件未记录。
 - Hugging Face Transformers，`qwen3_omni_moe` 实现：Thinker / Talker / MTP / Code2Wav 的分工与每帧 16 个编号，见[第 3 章参考资料](03-speech-output.md#参考资料)。
+- NVIDIA，[Multi-Process Service 文档](https://docs.nvidia.com/deploy/mps/index.html)：多个进程默认分时使用 GPU，MPS 让它们的 Kernel 并发执行。

@@ -36,7 +36,7 @@
 
 16 个编号如果全由 Talker 生成，每秒要跑 12.5 × 16 = 200 步大模型；拆成两级后，大模型每秒只跑 12.5 步，其余 187.5 步落在很小的 Code Predictor 上。实时输出的要求是：Talker 一步加 Code Predictor 15 步，总时间不超过 80 ms。
 
-这里只讲生成编号的结构；Talker 如何读取 Thinker 的输出、Code2Wav 的流式解码细节这里不展开。
+这里只讲生成编号的结构；Talker 如何读取 Thinker 的输出这里不展开，Code2Wav 怎么分块流式解码见[第 4 章](04-serving-stages.md#code2wav每-10-帧一块带-25-帧左上下文)。
 
 ## 参考资料
 

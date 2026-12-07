@@ -55,6 +55,7 @@ LLM 推理系统、多模态模型、GPU 性能分析、CUDA 算子和模型量�
 <a class="mls-card" href="omni/02-audio-input/"><span class="mls-card__n">02</span><span class="mls-card__title">音频输入与占位 Token</span><span class="mls-card__hook">每 100 帧 13 个 Token</span></a>
 <a class="mls-card" href="omni/03-speech-output/"><span class="mls-card__n">03</span><span class="mls-card__title">语音输出：Talker 与 MTP</span><span class="mls-card__hook">一帧 16 个编号由谁生成</span></a>
 <a class="mls-card" href="omni/04-serving-stages/"><span class="mls-card__n">04</span><span class="mls-card__title">服务化：Stage 与调度</span><span class="mls-card__hook">7 个 Stage、三类调度器、Talker 独占一张卡</span></a>
+<a class="mls-card" href="omni/05-full-duplex/"><span class="mls-card__n">05</span><span class="mls-card__title">全双工：边说边听</span><span class="mls-card__hook">不靠 800 ms 静音判断轮次</span></a>
 </div>
 
 ## 性能分析、CUDA 与量化

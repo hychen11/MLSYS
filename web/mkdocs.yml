@@ -8,6 +8,9 @@ edit_uri: edit/main/content/
 # 笔记正文在 ../content，本目录只放站点渲染相关的配置和主题
 docs_dir: ../content
 site_dir: site   # 构建产物，已 gitignore
+# 生成配图的脚本和素材，只留在仓库里，不发布
+exclude_docs: |
+  assets/src/
 
 theme:
   name: material
@@ -123,6 +126,7 @@ nav:
       - 音频输入与占位 Token: omni/02-audio-input.md
       - 语音输出：Talker 与 MTP: omni/03-speech-output.md
       - 服务化：Stage、进程与调度: omni/04-serving-stages.md
+      - 全双工：边说边听: omni/05-full-duplex.md
   - 性能分析:
       - Roofline 与 Nsight: performance/roofline.md
   - CUDA 算子:
