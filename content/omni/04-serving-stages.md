@@ -106,23 +106,10 @@ sequenceDiagram
 | 多个 Stage 一个进程 | Qwen3-Omni 纯文本模式 | 函数调用，传 Python 对象引用 | 没有序列化和 IPC | 共用一个解释器，CPU 工作抢 GIL；一个 Stage 崩溃，整个进程一起退出 |
 | 一个 Stage 多个进程 | `thinker` 做张量并行（TP） | 对外仍是一个 Stage | 模型放得下、跑得快 | 每层都要 All-Reduce，各进程步调一致 |
 
-```mermaid
-flowchart LR
-    subgraph A["一个 Stage 一个进程（语音模式）"]
-        direction TB
-        a1["进程：thinker"] -- 消息 --> a2["进程：talker_ar"] -- 消息 --> a3["进程：code2wav"]
-    end
-    subgraph B["多个 Stage 一个进程（纯文本模式）"]
-        direction TB
-        b1["preprocessing"] -- 函数调用 --> b2["thinker"] -- 函数调用 --> b3["decode"]
-    end
-    subgraph C["一个 Stage 多个进程（TP）"]
-        direction TB
-        c1["进程 0：thinker 一半权重<br/>GPU 0"] <-- 每层 All-Reduce --> c2["进程 1：thinker 另一半权重<br/>GPU 1"]
-    end
-```
+![三栏：左栏三个虚线进程框各包一个 Stage，之间是跨进程消息；中栏一个进程框包三个 Stage，之间是函数调用；右栏一个 thinker Stage 框里有 GPU 0、GPU 1 两个进程，之间每层 All-Reduce](../assets/omni-stage-process-layouts-light.svg#only-light)
+![三栏：左栏三个虚线进程框各包一个 Stage，之间是跨进程消息；中栏一个进程框包三个 Stage，之间是函数调用；右栏一个 thinker Stage 框里有 GPU 0、GPU 1 两个进程，之间每层 All-Reduce](../assets/omni-stage-process-layouts-dark.svg#only-dark)
 
-图：三种布局。左边每个框是一个独立进程，箭头是跨进程消息；中间三个 Stage 在同一个进程里，箭头是函数调用；右边两个进程合起来才是一个 `thinker` Stage，上游给它发一条消息，下游从它那里收到一份结果。
+图：三种布局。实线框是 Stage，虚线框是进程；蓝色是 Loop 类 Stage，灰色是不跑模型的 CPU 工作，无底色的 `code2wav` 跑模型但不是 Loop（它属于流式，见[下一节](#三类调度器)）。左栏每个 Stage 独占一个进程，Stage 之间的箭头是跨进程消息。中栏三个 Stage 在同一个进程里，箭头是函数调用。右栏反过来，一个 `thinker` Stage 里有两个进程，GPU 0 和 GPU 1 各持一半权重，每层做一次 All-Reduce；对外它只有一条入边和一条出边：上游发来一条消息，下游收到一份结果。每栏底部的好处和代价是上表最后两列的缩写。
 
 **一个 Stage 一个进程。** 好处来自 GIL（全局解释器锁，同一时刻只有一个线程能执行 Python 代码，见[推理部分第 10 章](../inference/10-cpu-overhead.md#问题单进程里-gpu-在等-python)）。调度循环每一步都有 CPU 工作：挑选这一轮的请求、准备 Batch 的元数据、采样后的记账。如果 `thinker` 和 `talker_ar` 在同一个进程里，`thinker` 的这些工作会推迟 `talker_ar` 的下一步，而 `talker_ar` 每帧只有 80 ms。分成两个进程后各有自己的解释器和 GIL，CPU 工作真正并行。代价是消息：7 号边每个 Token 要传一个 4 KiB 的向量，4 号边一次要传 3136 KiB。
 

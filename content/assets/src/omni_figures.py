@@ -9,7 +9,8 @@
 
 颜色取自 web/theme/stylesheets/extra.css 的 --mls-* 变量（底色、文字、线），
 系列色用经过色盲区分度校验的四色：橙（thinker / GPU 0 上的 Stage）、
-青（编码器）、黄（code2wav）、蓝（talker）。
+青（编码器）、黄（code2wav）、蓝（talker）。结构图（Stage 与进程）沿用
+omni-seven-stages.png 的约定：accent 蓝 = Loop，灰 = 无模型，无底色 = 其他跑模型的 Stage，虚线框 = 进程。
 """
 
 from pathlib import Path
@@ -21,13 +22,17 @@ THEMES = {
         bg="#ffffff", text="#1c1b19", muted="#7a776f", faint="#b0aca2",
         line="#e6e3db", neutral="#d9d5cb",
         orange="#f47230", aqua="#00b894", yellow="#f2a600", blue="#257de0",
+        accent="#2f5bea", accent_soft="#e3eaff", grey_fill="#ece9e1",
     ),
     "dark": dict(
         bg="#1e2024", text="#e7e5e0", muted="#a19e96", faint="#6c6a64",
         line="#2d2f35", neutral="#4a4c52",
         orange="#e76624", aqua="#00a888", yellow="#d28e05", blue="#338ced",
+        accent="#7c9bff", accent_soft="#2b3143", grey_fill="#2d2f35",
     ),
 }
+
+MONO = '"SF Mono", Menlo, Consolas, "Roboto Mono", monospace'
 
 FONT = ('-apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", '
         '"Microsoft YaHei", "Inter", sans-serif')
@@ -49,12 +54,29 @@ class Svg:
             f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
             f'stroke="{color}" stroke-width="{width}"{d}/>')
 
-    def text(self, x, y, s, size=13, color=None, anchor="start", weight=400):
+    def text(self, x, y, s, size=13, color=None, anchor="start", weight=400, mono=False):
         color = color or self.c["text"]
         s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        fam = f" font-family='{MONO}'" if mono else ""
         self.items.append(
             f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" fill="{color}" '
-            f'text-anchor="{anchor}" font-weight="{weight}">{s}</text>')
+            f'text-anchor="{anchor}" font-weight="{weight}"{fam}>{s}</text>')
+
+    def box(self, x, y, w, h, fill, stroke, width=1.2, rx=8, dash=None):
+        d = f' stroke-dasharray="{dash}"' if dash else ""
+        self.items.append(
+            f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="{rx}" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{width}"{d}/>')
+
+    def arrow_v(self, x, y1, y2, color, both=False, head=7):
+        """竖直箭头，从 y1 指向 y2；both=True 时两头都有箭头。"""
+        sgn = 1 if y2 > y1 else -1
+        a = y1 + (sgn * head if both else 0)
+        self.line(x, a, x, y2 - sgn * head, color, 1.5)
+        for tip, d in ((y2, sgn),) + (((y1, -sgn),) if both else ()):
+            self.items.append(
+                f'<path d="M{x - head * 0.6:.1f},{tip - d * head:.1f} L{x:.1f},{tip:.1f} '
+                f'L{x + head * 0.6:.1f},{tip - d * head:.1f} Z" fill="{color}"/>')
 
     def render(self):
         defs = (
@@ -289,10 +311,106 @@ def fig_duplex(c):
     return s
 
 
+# ---------------------------------------------------------------- 6. Stage 与进程
+def fig_stage_process(c):
+    W, H = 720, 500
+    s = Svg(W, H, c)
+    m, gap = 12, 24
+    cw = (W - 2 * m - 2 * gap) / 3
+    cols = [m + i * (cw + gap) for i in range(3)]
+    P = 84                                   # 图主体的顶边
+    stage_y = [P + 26, P + 140, P + 254]     # 左、中两栏 Stage 框的顶边，彼此对齐
+    SH = 36
+
+    def stage(x, y, w, name, kind):
+        fill, stroke = dict(
+            loop=(c["accent_soft"], c["accent"]),
+            cpu=(c["grey_fill"], c["faint"]),
+            once=(c["bg"], c["text"]),
+        )[kind]
+        s.box(x, y, w, SH, fill, stroke, 1.4)
+        s.text(x + w / 2, y + 23, name, 14, anchor="middle", weight=600, mono=True)
+
+    def process(x, y, w, h, label):
+        s.box(x, y, w, h, "none", c["muted"], 1.3, rx=10, dash="5 4")
+        s.text(x + 10, y + 17, label, 12, c["muted"])
+
+    def edge(x, y1, y2, label, both=False):
+        s.arrow_v(x, y1, y2, c["muted"], both)
+        s.text(x + 10, (y1 + y2) / 2 + 5, label, 12.5, c["text"])
+
+    heads = [("一个 Stage 一个进程", "Qwen3-Omni 语音模式（默认）"),
+             ("多个 Stage 一个进程", "Qwen3-Omni 纯文本模式"),
+             ("一个 Stage 多个进程", "thinker 做张量并行（TP）")]
+    feet = [("CPU 工作互不拖慢", "消息要序列化或走共享内存"),
+            ("没有序列化和 IPC", "抢 GIL；一个崩溃全部退出"),
+            ("模型放得下、跑得快", "每层 All-Reduce，步调一致")]
+    for x, (t, e), (good, bad) in zip(cols, heads, feet):
+        s.text(x + cw / 2, 30, t, 15, anchor="middle", weight=600)
+        s.text(x + cw / 2, 52, e, 12.5, c["muted"], "middle")
+        s.text(x + 4, P + 330, "好处", 12.5, c["muted"], weight=600)
+        s.text(x + 36, P + 330, good, 12.5)
+        s.text(x + 4, P + 352, "代价", 12.5, c["muted"], weight=600)
+        s.text(x + 36, P + 352, bad, 12.5)
+    for x in cols[1:]:
+        s.line(x - gap / 2, 16, x - gap / 2, P + 360, c["line"])
+
+    # 左：三个进程，各包一个 Stage
+    x = cols[0]
+    for i, (name, kind) in enumerate((("thinker", "loop"), ("talker_ar", "loop"),
+                                      ("code2wav", "once"))):
+        y = stage_y[i] - 26
+        process(x + 8, y, cw - 16, 72, "进程")
+        stage(x + 24, stage_y[i], cw - 48, name, kind)
+        if i < 2:
+            edge(x + cw / 2 - 40, y + 75, stage_y[i + 1] - 29, "消息（跨进程）")
+
+    # 中：一个进程包三个 Stage
+    x = cols[1]
+    process(x + 8, P, cw - 16, 300, "一个进程")
+    for i, (name, kind) in enumerate((("preprocessing", "cpu"), ("thinker", "loop"),
+                                      ("decode", "cpu"))):
+        stage(x + 24, stage_y[i], cw - 48, name, kind)
+        if i < 2:
+            edge(x + cw / 2 - 40, stage_y[i] + SH + 3, stage_y[i + 1] - 3, "函数调用")
+
+    # 右：一个 Stage 跨两个进程
+    x = cols[2]
+    edge(x + cw / 2, P, P + 32, "上游：一条消息")
+    s.box(x + 8, P + 36, cw - 16, 212, c["accent_soft"], c["accent"], 1.4)
+    s.text(x + 22, P + 60, "thinker", 14, weight=600, mono=True)
+    s.text(x + cw - 22, P + 60, "一个 Stage", 12, c["muted"], "end")
+    for k, y in enumerate((P + 74, P + 174)):
+        s.box(x + 20, y, cw - 40, 60, c["bg"], c["muted"], 1.3, rx=10, dash="5 4")
+        s.text(x + cw / 2, y + 25, f"进程 {k} · GPU {k}", 13, anchor="middle")
+        s.text(x + cw / 2, y + 45, "一半权重", 12, c["muted"], "middle")
+    s.arrow_v(x + cw / 2 - 40, P + 137, P + 171, c["muted"], both=True)
+    s.text(x + cw / 2 - 28, P + 159, "每层 All-Reduce", 12.5)
+    edge(x + cw / 2, P + 252, P + 292, "下游：一份结果")
+
+    # 图例
+    ly = H - 26
+    s.line(m, ly - 28, W - m, ly - 28, c["line"])
+    s.text(m + 4, ly, "实线框是 Stage：", 12, c["muted"])
+    lx = m + 4 + 98
+    for label, fill, stroke, dash in (
+            ("Loop", c["accent_soft"], c["accent"], None),
+            ("无模型、只用 CPU", c["grey_fill"], c["faint"], None),
+            ("其他跑模型的 Stage", c["bg"], c["text"], None),
+            ("虚线框是进程", "none", c["muted"], "5 4")):
+        if dash:
+            lx += 20
+        s.box(lx, ly - 12, 22, 14, fill, stroke, 1.3, rx=3, dash=dash)
+        s.text(lx + 28, ly, label, 12, c["muted"])
+        lx += 28 + sum(12 if ord(ch) > 0x2e80 else 7 for ch in label) + 22
+    return s
+
+
 if __name__ == "__main__":
     save("omni-gpu-memory", fig_memory)
     save("omni-talker-colocation", fig_talker_timeline)
     save("omni-code2wav-windows", fig_c2w_windows)
     save("omni-code2wav-decode-count", fig_c2w_decode_count)
     save("omni-full-duplex", fig_duplex)
+    save("omni-stage-process-layouts", fig_stage_process)
     print("written to", OUT)
